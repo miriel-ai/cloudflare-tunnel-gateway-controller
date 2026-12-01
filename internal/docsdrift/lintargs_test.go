@@ -17,13 +17,16 @@ import (
 
 // lintCommandDocs are the files and trees whose golangci-lint invocations
 // must match the CI arguments. Every line mentioning `golangci-lint run`
-// in any tracked markdown file must carry the CI --build-tags value.
+// in any tracked markdown file, and in the Makefile that the docs point
+// contributors at, must carry the CI --build-tags value.
 // Directories are walked recursively so a new doc page cannot dodge the
 // guard by not being enumerated.
 var lintCommandDocs = []string{
 	"CLAUDE.md",
 	"README.md",
+	"CONTRIBUTING.md",
 	".github/pull_request_template.md",
+	"Makefile",
 	"docs",
 }
 
@@ -67,16 +70,10 @@ func TestDocumentedLintCommandsCarryCIBuildTags(t *testing.T) {
 			continue
 		}
 
-		walkErr := filepath.Walk(abs, func(path string, fi os.FileInfo, err error) error {
-			if err != nil {
-				return err
+		walkErr := walkRegularFiles(abs, nil, func(path string) error {
+			if filepath.Ext(path) == ".md" {
+				checkLintCommands(t, repoRoot, path, want)
 			}
-
-			if fi.IsDir() || filepath.Ext(path) != ".md" {
-				return nil
-			}
-
-			checkLintCommands(t, repoRoot, path, want)
 
 			return nil
 		})

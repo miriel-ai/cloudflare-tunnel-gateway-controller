@@ -40,8 +40,9 @@ go test -v -race ./internal/dns/... -run TestDetectClusterDomain
 # (generators pinned in hack/tools/go.mod; CI fails on a stale result via make verify-generated)
 make generate
 
-# Run linter (all errors must be fixed before committing)
-golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest
+# Run linter (all errors must be fixed before committing); the target sets the
+# memory limit and timeout that CI uses
+make lint
 
 # Lint markdown files
 markdownlint-cli2 '**/*.md'
@@ -413,7 +414,7 @@ Run checks relevant to the files you changed:
 
 | Changed Files | Required Checks |
 |---------------|-----------------|
-| `*.go` | `go test -race ./...` and `golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest` |
+| `*.go` | `go test -race ./...` and `make lint` |
 | `api/v1alpha1/**` | `make generate` (deepcopy, chart CRDs, `docs/reference/api.md`); CI runs `make verify-generated` |
 | `charts/**` | `helm unittest`, `helm lint`, `./hack/chart-reuse-values.sh`, `make helm-docs` |
 | `**/*.md` | `markdownlint-cli2 '**/*.md'` |
@@ -423,7 +424,7 @@ Quick reference commands:
 
 ```bash
 # Go code changes
-go test -race ./... && golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest
+go test -race ./... && make lint
 
 # Helm chart changes
 helm unittest charts/cloudflare-tunnel-gateway-controller && \
@@ -445,7 +446,7 @@ Before creating a PR, verify all checklist items from `.github/pull_request_temp
 
 1. **Testing**
    - All tests pass locally (`go test ./...`)
-   - Linters pass locally (`golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest`)
+   - Linters pass locally (`make lint`)
    - Markdown linting passes (`markdownlint-cli2 '**/*.md'`)
    - Helm tests pass (`helm unittest charts/cloudflare-tunnel-gateway-controller`)
    - Helm lint passes (`helm lint charts/cloudflare-tunnel-gateway-controller`)
@@ -459,6 +460,7 @@ Before creating a PR, verify all checklist items from `.github/pull_request_temp
 
 3. **Code Quality**
    - Commit messages follow semantic format (`type(scope): description`)
+   - Every commit signed off and AI assistance disclosed per `CONTRIBUTING.md` → Sign-off and AI Disclosure
    - No secrets or credentials in code
    - Breaking changes documented (if any)
 
@@ -565,7 +567,7 @@ Always assign a milestone when creating issues. Use the lowest-numbered open `vX
 
 ### Overview
 
-Official Gateway API conformance suite (`sigs.k8s.io/gateway-api/conformance` v1.6.3) runs against a kind cluster with a real Cloudflare Tunnel.
+Official Gateway API conformance suite (`sigs.k8s.io/gateway-api/conformance` v1.7.0) runs against a kind cluster with a real Cloudflare Tunnel.
 
 ### Cloudflare Edge Constraints
 

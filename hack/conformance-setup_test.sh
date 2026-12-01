@@ -117,15 +117,35 @@ fi
 # error instead of the check's message. The PATH here mirrors the system
 # directories minus the one tool, since /bin and /usr/bin both carry it on a
 # merged-/usr host.
-for missing in xxd curl; do
-  mirror="${tmp}/no-${missing}"
+# mirror_path <mirror> <missing> <dir>... links every entry of each dir into
+# mirror except <missing>; the first dir to carry a name wins.
+mirror_path() {
+  local mirror="$1" missing="$2" dir bin name
+  shift 2
   mkdir -p "${mirror}"
-  for dir in /usr/bin /bin; do
+  for dir in "$@"; do
     for bin in "${dir}"/*; do
       name="${bin##*/}"
-      [[ "${name}" == "${missing}" || -e "${mirror}/${name}" ]] || ln -s "${bin}" "${mirror}/${name}"
+      # -L, not -e: -e follows the link and is false for a dangling one.
+      [[ "${name}" == "${missing}" || -L "${mirror}/${name}" ]] || ln -s "${bin}" "${mirror}/${name}" || return 1
     done
   done
+}
+
+# A dangling symlink in a system directory (ubuntu-26.04 ships one) seen
+# through both halves of a merged /usr must not abort the mirror.
+dangling_src="${tmp}/dangling-src"
+mkdir -p "${dangling_src}"
+ln -s "${tmp}/nowhere" "${dangling_src}/broken"
+if (mirror_path "${tmp}/dangling-mirror" xxd "${dangling_src}" "${dangling_src}") 2>/dev/null; then
+  pass "a dangling system symlink does not abort the PATH mirror"
+else
+  flunk "a dangling system symlink does not abort the PATH mirror"
+fi
+
+for missing in xxd curl; do
+  mirror="${tmp}/no-${missing}"
+  mirror_path "${mirror}" "${missing}" /usr/bin /bin
   out="$(system_path="${mirror}" run_prereq Linux)"
   if grep --quiet "${missing} is not installed" <<< "${out}"; then
     pass "a host without ${missing} gets the prerequisite message"
@@ -443,14 +463,24 @@ fi
 prober="${script_dir}/probe-ttlsh.sh"
 probe_stub_dir="${tmp}/probestubs"
 mkdir -p "${probe_stub_dir}"
-# PROBE_CODES lists one response per attempt: an HTTP status, or "hang" for a
-# request that never answers (curl's exit 28 after --max-time).
+# PROBE_CODES lists one response per attempt: an HTTP status, "hang" for a
+# request that never answers (curl's exit 28 after --max-time), or "slow:N"
+# for a 202 that takes N seconds, which hangs if N exceeds the --max-time the
+# probe passed. No real time passes.
 cat > "${probe_stub_dir}/curl" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "${CURL_LOG}"
 attempt="$(grep --count . "${CURL_LOG}")"
 read -r -a codes <<< "${PROBE_CODES}"
 code="${codes[$((attempt - 1))]:-hang}"
+if [[ "${code}" == slow:* ]]; then
+  max=0
+  while [[ $# -gt 0 ]]; do
+    [[ "$1" == "--max-time" ]] && max="$2"
+    shift
+  done
+  if (( ${code#slow:} > max )); then code=hang; else code=202; fi
+fi
 if [[ "${code}" == "hang" ]]; then
   printf '000'
   exit 28
@@ -497,6 +527,22 @@ else
   flunk "one hung probe is retried (publish=${probe_result:-unset})"
 fi
 
+# CI saw upload initiation answer in 10-15 s while ttl.sh was storing blobs,
+# and runs probed in the same minutes skipped publishing on a 15 s bound.
+run_probe "slow:30"
+if [[ "${probe_result}" == "true" ]]; then
+  pass "a slow upload initiation that still answers lets CI publish"
+else
+  flunk "a slow upload initiation that still answers lets CI publish (publish=${probe_result:-unset})"
+fi
+
+run_probe "slow:120 slow:120"
+if [[ "${probe_result}" == "false" ]]; then
+  pass "an upload initiation that does not answer within the bound skips publishing"
+else
+  flunk "an upload initiation that does not answer within the bound skips publishing (publish=${probe_result:-unset})"
+fi
+
 run_probe "503 503"
 if [[ "${probe_result}" == "false" ]]; then
   pass "an upload initiation that is refused skips publishing"
@@ -504,24 +550,66 @@ else
   flunk "an upload initiation that is refused skips publishing (publish=${probe_result:-unset})"
 fi
 
-# The probe only helps if every write to ttl.sh honours it, and a stall that
-# starts after the probe passed is bounded only by the step's own timeout.
-pr_workflow="${repo_root}/.github/workflows/pr.yaml"
-ttlsh_writes=".jobs | to_entries[] | .value as \$job | \$job.steps[]
-  | select(((.with.outputs // \"\") | test(\"push=true\")) or ((.run // \"\") | test(\"helm push|imagetools create\")))"
-write_count="$(yq "[${ttlsh_writes}] | length" "${pr_workflow}")"
-unbounded="$(yq "${ttlsh_writes} | select(.[\"timeout-minutes\"] == null) | .name" "${pr_workflow}")"
-ungated="$(yq "${ttlsh_writes} | select(((.if // \"\") + (\$job.if // \"\")) | test(\"needs.registry-probe.outputs.publish == 'true'\") | not) | .name" "${pr_workflow}")"
-if [[ "${write_count}" -ge 4 && -z "${unbounded}" ]]; then
-  pass "every pr.yaml step that writes to ttl.sh has its own timeout (${write_count} steps)"
+# Publishing to ttl.sh is best-effort: a registry that is slow, refusing or
+# gone must leave every required check green, and a build failure must still
+# turn one red. Statically that is four properties of pr.yaml. Every step that
+# talks to a registry for publishing (ttl.sh, or gcr.io for crane) is skipped
+# when the probe says no, is bounded by its own timeout, and carries
+# continue-on-error. Conversely, continue-on-error sits on nothing else -- in
+# particular on no step that can build -- so it can only ever hide a failure
+# to publish. The probe job itself is exempt: its script always exits 0 and it
+# is not a required check.
+pr_workflow="${PR_WORKFLOW:-${repo_root}/.github/workflows/pr.yaml}"
+registry_steps=".jobs | to_entries[] | select(.key != \"registry-probe\") | .value as \$job | \$job.steps[]
+  | select(((.with.outputs // \"\") | test(\"push=true\")) or .with.push == true
+      or ((.run // \"\") | test(\"helm push|imagetools|crane|push-manifest-list\\\\.sh|publish\\\\.sh|blobs/uploads|curl \")))"
+registry_count="$(yq "[${registry_steps}] | length" "${pr_workflow}")"
+unbounded="$(yq "${registry_steps} | select(.[\"timeout-minutes\"] == null) | .name" "${pr_workflow}")"
+ungated="$(yq "${registry_steps} | select(((.if // \"\") + (\$job.if // \"\")) | test(\"needs.registry-probe.outputs.publish == 'true'\") | not) | .name" "${pr_workflow}")"
+unmasked="$(yq "${registry_steps} | select(.[\"continue-on-error\"] != true) | .name" "${pr_workflow}")"
+masked_other="$(yq ".jobs[].steps[] | select(.[\"continue-on-error\"] == true)
+  | select(((.run // \"\") | test(\"helm push|imagetools|crane|push-manifest-list\\\\.sh|publish\\\\.sh|blobs/uploads|curl \")) | not) | .name" "${pr_workflow}")"
+masked_build="$(yq ".jobs[].steps[] | select(.[\"continue-on-error\"] == true)
+  | select(((.uses // \"\") | test(\"docker/build-push-action\")) or ((.run // \"\") | test(\"buildx build|docker build |docker image build|helm package\"))) | .name" "${pr_workflow}")"
+pushing_build="$(yq ".jobs[].steps[] | select((.uses // \"\") | test(\"docker/build-push-action\"))
+  | select(.with.push == true or ((.with.outputs // \"\") | test(\"push=true|type=image|type=registry\"))) | .name" "${pr_workflow}")"
+if [[ "${registry_count}" -ge 6 && -z "${unbounded}" ]]; then
+  pass "every pr.yaml step that talks to a registry has its own timeout (${registry_count} steps)"
 else
-  flunk "every pr.yaml step that writes to ttl.sh has its own timeout (${write_count} steps; unbounded: ${unbounded//$'\n'/, })"
+  flunk "every pr.yaml step that talks to a registry has its own timeout (${registry_count} steps; unbounded: ${unbounded//$'\n'/, })"
 fi
-if [[ "${write_count}" -ge 4 && -z "${ungated}" ]]; then
-  pass "every pr.yaml step that writes to ttl.sh is skipped when the probe fails"
+if [[ "${registry_count}" -ge 6 && -z "${ungated}" ]]; then
+  pass "every pr.yaml step that talks to a registry is skipped when the probe fails"
 else
-  flunk "every pr.yaml step that writes to ttl.sh is skipped when the probe fails (ungated: ${ungated//$'\n'/, })"
+  flunk "every pr.yaml step that talks to a registry is skipped when the probe fails (ungated: ${ungated//$'\n'/, })"
 fi
+if [[ "${registry_count}" -ge 6 && -z "${unmasked}" ]]; then
+  pass "no pr.yaml step that talks to a registry can fail its job"
+else
+  flunk "no pr.yaml step that talks to a registry can fail its job (no continue-on-error: ${unmasked//$'\n'/, })"
+fi
+if [[ -z "${masked_other}" ]]; then
+  pass "continue-on-error in pr.yaml sits only on steps that talk to a registry"
+else
+  flunk "continue-on-error in pr.yaml sits only on steps that talk to a registry (also on: ${masked_other//$'\n'/, })"
+fi
+if [[ -z "${masked_build}" ]]; then
+  pass "no pr.yaml step that can build carries continue-on-error"
+else
+  flunk "no pr.yaml step that can build carries continue-on-error (${masked_build//$'\n'/, })"
+fi
+if [[ -z "${pushing_build}" ]]; then
+  pass "no pr.yaml build step pushes, so pushing never rebuilds"
+else
+  flunk "no pr.yaml build step pushes, so pushing never rebuilds (${pushing_build//$'\n'/, })"
+fi
+for mandatory in "Build" "Package chart"; do
+  if [[ "$(yq "[.jobs[].steps[] | select(.name == \"${mandatory}\" and .[\"continue-on-error\"] != true)] | length" "${pr_workflow}")" -ge 1 ]]; then
+    pass "pr.yaml '${mandatory}' fails its job when it fails"
+  else
+    flunk "pr.yaml '${mandatory}' fails its job when it fails"
+  fi
+done
 
 # A matrix job skipped by its own `if` reports one check under the unexpanded
 # `${{ matrix.* }}` name, so the per-leg names branch protection requires
@@ -743,7 +831,11 @@ cat > "${gh_stub_dir}/gh" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
   pr)  [[ -n "${FIXTURE_HEAD:-}" ]] || exit 1; echo "${FIXTURE_HEAD}" ;;
-  api) if [[ "$2" == */artifacts* ]]; then cat "${FIXTURE_ARTIFACTS}"; else cat "${FIXTURE_RUNS}"; fi ;;
+  api) case "$2" in
+         *name=image-ref-proxy*) cat "${FIXTURE_PROXY_ARTIFACTS:-${FIXTURE_ARTIFACTS}}" ;;
+         */artifacts*) cat "${FIXTURE_ARTIFACTS}" ;;
+         *) cat "${FIXTURE_RUNS}" ;;
+       esac ;;
   *)   exit 1 ;;
 esac
 STUB
@@ -772,7 +864,8 @@ runs_fixture() {
 check_finder() {
   local expected="$1" label="$2" fixture="$3" want="${4:-}" actual=0 out
   out="$(PATH="${gh_stub_dir}:/usr/bin:/bin" FIXTURE_HEAD="${ci_head}" FIXTURE_RUNS="${fixture}" \
-    FIXTURE_ARTIFACTS="${artifacts_fixture}" bash "${finder}" 733 2>&1)" || actual=$?
+    FIXTURE_ARTIFACTS="${artifacts_fixture}" FIXTURE_PROXY_ARTIFACTS="${FIXTURE_PROXY_ARTIFACTS:-}" \
+    bash "${finder}" 733 2>&1)" || actual=$?
   if [[ "${actual}" -ne "${expected}" ]]; then
     flunk "${label}: expected exit ${expected}, got ${actual}"
   elif [[ -n "${want}" ]] && ! grep --quiet --fixed-strings "${want}" <<< "${out}"; then
@@ -834,6 +927,19 @@ artifacts_fixture="${tmp}/artifacts-malformed.json"
 check_finder 1 "an artifacts response without a count is refused" "${tmp}/runs-ok.json" "no artifact count"
 artifacts_fixture="${tmp}/artifacts-published.json"
 
+# Publishing is best-effort per component, so a successful run can carry one
+# image reference without the other. Deploying half of it is not an option.
+FIXTURE_PROXY_ARTIFACTS="${tmp}/artifacts-none.json" check_finder 1 \
+  "a run that published the controller but not the proxy is refused as such" \
+  "${tmp}/runs-ok.json" "published the controller image but not the proxy image"
+artifacts_fixture="${tmp}/artifacts-none.json"
+FIXTURE_PROXY_ARTIFACTS="${tmp}/artifacts-published.json" check_finder 1 \
+  "a run that published the proxy but not the controller is refused as such" \
+  "${tmp}/runs-ok.json" "published the proxy image but not the controller image"
+FIXTURE_PROXY_ARTIFACTS="${tmp}/artifacts-malformed.json" check_finder 1 \
+  "a proxy artifacts response without a count is refused" "${tmp}/runs-ok.json" "no artifact count"
+artifacts_fixture="${tmp}/artifacts-published.json"
+
 # The head the artifacts are bound to is the one the caller must verify against.
 check_finder 0 "the resolved head is reported to the caller" \
   "${tmp}/runs-ok.json" "head_sha=${ci_head}"
@@ -865,6 +971,38 @@ for gated in "Download SARIF artifact" "Upload SARIF to GitHub Security" "Check 
     flunk "pr-privileged.yaml '${gated}' runs only for the PR this run built"
   fi
 done
+
+# The privileged workflow holds a write token and runs scripts from its own
+# checkout, while every artifact it downloads was written by a pull-request
+# run. One artifact file landing on a script would run that run's code with
+# the token, so downloads go only under untrusted/, the checkout only to
+# trusted/, and every script runs from there.
+privileged="${PRIVILEGED_WORKFLOW:-${repo_root}/.github/workflows/pr-privileged.yaml}"
+stray_downloads="$(yq '.jobs[].steps[] | select((.uses // "") | test("actions/download-artifact"))
+  | select((.with.path // "") | test("^untrusted/") | not) | .name' "${privileged}")"
+download_count="$(yq '[.jobs[].steps[] | select((.uses // "") | test("actions/download-artifact"))] | length' "${privileged}")"
+if [[ "${download_count}" -ge 3 && -z "${stray_downloads}" ]]; then
+  pass "pr-privileged.yaml downloads every artifact under untrusted/ (${download_count} steps)"
+else
+  flunk "pr-privileged.yaml downloads every artifact under untrusted/ (outside it: ${stray_downloads//$'\n'/, })"
+fi
+stray_checkouts="$(yq '.jobs[].steps[] | select((.uses // "") | test("actions/checkout"))
+  | select(.with.path != "trusted") | .name' "${privileged}")"
+stray_scripts="$(yq '.jobs[].steps[] | select((.run // "") | test("hack/")) | select((.run // "") | test("(^|[^/])trusted/hack/") | not) | .name' "${privileged}")"
+if [[ -z "${stray_checkouts}" && -z "${stray_scripts}" ]]; then
+  pass "pr-privileged.yaml runs scripts only from its trusted/ checkout"
+else
+  flunk "pr-privileged.yaml runs scripts only from its trusted/ checkout (${stray_checkouts//$'\n'/, } ${stray_scripts//$'\n'/, })"
+fi
+# Values derived from a pull-request run's artifacts reach a script only as
+# environment variables, never pasted into its source. The PR number is the
+# one exception: its step refuses anything but digits.
+interpolated="$(yq '.jobs[].steps[] | select(((.run // "") + (.with.script // "")) | test("\$\{\{ *steps\.(published|refs|meta|match)\.outputs")) | .name' "${privileged}")"
+if [[ -z "${interpolated}" ]]; then
+  pass "pr-privileged.yaml pastes no artifact-derived output into a script"
+else
+  flunk "pr-privileged.yaml pastes no artifact-derived output into a script (${interpolated//$'\n'/, })"
+fi
 
 # The finder and the privileged workflow select runs by the workflow's display
 # name, which has to stay equal to pr.yaml's own `name:`.

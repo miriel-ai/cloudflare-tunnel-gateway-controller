@@ -150,6 +150,10 @@ type pushTarget struct {
 	// not flip a route condition, so the failure is surfaced only past a
 	// threshold. A successful push or a steady-state skip resets it to 0.
 	consecutivePushFail int
+	// consecutiveLostRace counts pushes in a row whose every refusing
+	// endpoint already held a newer config. Below
+	// lostRaceEscalationThreshold such a push is not a failure.
+	consecutiveLostRace int
 	// syncsInFlight counts syncs of this partition whose push is on the wire:
 	// raised in preparePush, lowered in recordPush on the same target. A replay
 	// that lost the push race reads it to tell whether a newer document may
@@ -161,6 +165,23 @@ type pushTarget struct {
 // document which is already cached or still being pushed, so the next replay
 // carries the newer one.
 var errReplaySuperseded = errors.New("replay superseded by a newer config push")
+
+// errPushSuperseded marks a sync push that every refusing endpoint refused
+// because it already held a newer config. It wraps the endpoints'
+// proxy.ErrLostConfigPushRace errors, so the re-delivery requeue still sees
+// them.
+var errPushSuperseded = errors.New("every refusing endpoint already holds a newer config")
+
+// supersededRunError is a superseded push's error with the run of superseded
+// pushes its own record made.
+type supersededRunError struct {
+	err    error
+	streak int
+}
+
+func (e *supersededRunError) Error() string { return e.err.Error() }
+
+func (e *supersededRunError) Unwrap() error { return e.err }
 
 // errReplayMissedPods marks a replay that reached every address DNS returned
 // while the EndpointSlice listed a pod DNS did not return yet, so that pod
@@ -206,7 +227,7 @@ func NewProxySyncer(
 		backendValidator:     newBackendRefValidator(refGrantValidator, "HTTPRoute"),
 		grpcBackendValidator: newBackendRefValidator(refGrantValidator, "GRPCRoute"),
 		protocolResolver:     recordingProtocolResolver(newBackendProtocolResolver(k8sClient)),
-		tlsResolver:          recordingTLSResolver(newBackendTLSResolver(k8sClient)),
+		tlsResolver:          recordingTLSResolver(newBackendTLSResolver(k8sClient, settings.clusterTrustBundles)),
 		gatewayCertLoader:    newGatewayClientCertLoader(k8sClient, controllerName),
 		controllerName:       controllerName,
 		configAuthority:      settings.configAuthority,
@@ -218,8 +239,9 @@ func NewProxySyncer(
 
 // proxySyncerSettings holds the options parsed at NewProxySyncer time.
 type proxySyncerSettings struct {
-	tracing         bool
-	configAuthority *configtls.Authority
+	tracing             bool
+	clusterTrustBundles bool
+	configAuthority     *configtls.Authority
 }
 
 // ProxySyncerOption configures a ProxySyncer at construction.
@@ -230,6 +252,15 @@ type ProxySyncerOption func(*proxySyncerSettings)
 func WithSyncerTracing() ProxySyncerOption {
 	return func(s *proxySyncerSettings) {
 		s.tracing = true
+	}
+}
+
+// WithClusterTrustBundles lets BackendTLSPolicy CA references to a
+// ClusterTrustBundle resolve. Set only when the API server serves
+// certificates.k8s.io/v1; otherwise such a reference stays unresolved.
+func WithClusterTrustBundles() ProxySyncerOption {
+	return func(s *proxySyncerSettings) {
+		s.clusterTrustBundles = true
 	}
 }
 
@@ -480,12 +511,12 @@ func recordingProtocolResolver(lookup backendProtocolLookup) proxy.BackendProtoc
 //     targets the service: returns nil → the proxy dials the backend in
 //     plaintext. TargetRefs name core Services only, so a ServiceImport never
 //     picks up the policy of a same-named Service.
-//   - The policies, a policy's CA ConfigMap, or the Service port name a
+//   - The policies, a policy's CA ConfigMap or ClusterTrustBundle, or the Service port name a
 //     SectionName needs cannot be read for a reason other than not
 //     existing: returns an error wrapping errBackendTLSUnresolved, and the
 //     partition's push is held back until the read succeeds.
 //   - A policy targets the service BUT cannot be enforced (missing
-//     ConfigMap, unsupported Group/Kind, empty ca.crt, malformed PEM,
+//     ConfigMap or ClusterTrustBundle, an API that is not served, unsupported Group/Kind, empty ca.crt, malformed PEM,
 //     wellKnownCACertificates alone, an unsupported SAN type): returns a
 //     *poisoned* config — an empty CA pool with the policy's Hostname, plus
 //     an Unenforceable cause. The converter then gives the backendRef the
@@ -500,7 +531,7 @@ func recordingProtocolResolver(lookup backendProtocolLookup) proxy.BackendProtoc
 //
 // Precedence per Gateway API: oldest creationTimestamp wins; on tie,
 // alphabetical {namespace}/{name}.
-func newBackendTLSResolver(c client.Client) backendTLSLookup {
+func newBackendTLSResolver(c client.Client, clusterTrustBundlesServed bool) backendTLSLookup {
 	return func(ctx context.Context, namespace, serviceName string, port int32, isService bool) (*proxy.BackendTLSConfig, error) {
 		if !isService {
 			return nil, nil
@@ -532,7 +563,7 @@ func newBackendTLSResolver(c client.Client) backendTLSLookup {
 			return poisonedBackendTLS(policy, serviceName, "it relies on wellKnownCACertificates, which this controller does not support"), nil
 		}
 
-		caBundle, ok, err := resolveCABundlePEM(ctx, c, policy)
+		caBundle, ok, err := resolveCABundlePEM(ctx, c, clusterTrustBundlesServed, policy)
 		if err != nil {
 			return nil, err
 		}
@@ -756,18 +787,21 @@ func isPolicyOlder(candidate, incumbent *gatewayv1.BackendTLSPolicy) bool {
 }
 
 // resolveCABundlePEM returns the concatenated PEM-encoded CA certificates of
-// the policy's valid CACertificateRefs, or ok=false when none is valid. Only
-// same-namespace ConfigMap refs with a "ca.crt" key holding at least one
-// parseable PEM CERTIFICATE block are valid (Core in Gateway API v1). An
+// the policy's valid CACertificateRefs, or ok=false when none is valid. Valid
+// refs are same-namespace ConfigMaps with a "ca.crt" key (Core) and, while the
+// API is served, ClusterTrustBundles (Extended), whose bundle holds at least
+// one parseable PEM CERTIFICATE block. An
 // invalid ref is left out of the trust pool, which only narrows it; with no
 // valid ref at all the proxy short-circuits the backend so traffic fails
-// closed rather than downgrading to plaintext. A ConfigMap read error other
-// than NotFound is returned wrapping errBackendTLSUnresolved instead.
-func resolveCABundlePEM(ctx context.Context, c client.Client, policy *gatewayv1.BackendTLSPolicy) (string, bool, error) {
+// closed rather than downgrading to plaintext. A read error other than
+// NotFound is returned wrapping errBackendTLSUnresolved instead.
+func resolveCABundlePEM(
+	ctx context.Context, c client.Client, clusterTrustBundlesServed bool, policy *gatewayv1.BackendTLSPolicy,
+) (string, bool, error) {
 	var bundle strings.Builder
 
 	for _, ref := range policy.Spec.Validation.CACertificateRefs {
-		caPEM, err := readCARef(ctx, c, policy.Namespace, ref)
+		caPEM, err := readCARef(ctx, c, clusterTrustBundlesServed, policy.Namespace, ref)
 		if err != nil {
 			return "", false, err
 		}
@@ -787,9 +821,15 @@ func resolveCABundlePEM(ctx context.Context, c client.Client, policy *gatewayv1.
 }
 
 // readCARef returns the CA bundle of one CACertificateRef, "" when the ref is
-// invalid, or an error wrapping errBackendTLSUnresolved when its ConfigMap
+// invalid, or an error wrapping errBackendTLSUnresolved when its object
 // cannot be read.
-func readCARef(ctx context.Context, c client.Client, namespace string, ref gatewayv1.LocalObjectReference) (string, error) {
+func readCARef(
+	ctx context.Context, c client.Client, clusterTrustBundlesServed bool, namespace string, ref gatewayv1.LocalObjectReference,
+) (string, error) {
+	if isClusterTrustBundleRef(ref) {
+		return readClusterTrustBundleRef(ctx, c, clusterTrustBundlesServed, string(ref.Name))
+	}
+
 	if !coregroup.Is(string(ref.Group)) || string(ref.Kind) != configMapKind {
 		return "", nil
 	}
@@ -810,6 +850,23 @@ func readCARef(ctx context.Context, c client.Client, namespace string, ref gatew
 	// garbage content under ca.crt would otherwise be passed through to
 	// the proxy and silently fail every TLS handshake at runtime.
 	caPEM := caCM.Data[configMapCAKey]
+	if !caBundleParses(caPEM) {
+		return "", nil
+	}
+
+	return caPEM, nil
+}
+
+func readClusterTrustBundleRef(ctx context.Context, c client.Client, served bool, name string) (string, error) {
+	caPEM, err := getClusterTrustBundlePEM(ctx, c, served, name)
+	if err != nil {
+		if errors.Is(err, errClusterTrustBundleNotServed) || apierrors.IsNotFound(err) {
+			return "", nil
+		}
+
+		return "", fmt.Errorf("%w: reading CA %w", errBackendTLSUnresolved, err)
+	}
+
 	if !caBundleParses(caPEM) {
 		return "", nil
 	}
@@ -977,9 +1034,13 @@ func (s *ProxySyncer) syncPartition(
 
 	delivered, pushErr := s.pushToEndpoints(ctx, logger, prep.cfg, resolvedEndpoints, authToken)
 
-	s.recordPush(prep.target, key, authToken, prep.cfgHash, prep.cfg, resolved, pushErr, delivered)
+	lostRaceRun := s.recordPush(prep.target, key, authToken, prep.cfgHash, prep.cfg, resolved, pushErr, delivered)
 
 	recorded = true
+
+	if errors.Is(pushErr, errPushSuperseded) {
+		pushErr = &supersededRunError{err: pushErr, streak: lostRaceRun}
+	}
 
 	return prep.diagnostics, pushErr
 }
@@ -1036,7 +1097,7 @@ func (s *ProxySyncer) preparePush(
 		logger = s.logger
 	}
 
-	logger.Info("syncing proxy config",
+	logger.Debug("syncing proxy config",
 		"partition", key, "httpRoutes", len(routes), "grpcRoutes", len(grpcRoutes))
 
 	ctx, readErrs := withBuildReadErrors(ctx)
@@ -1057,7 +1118,7 @@ func (s *ProxySyncer) preparePush(
 	// controller will not serve as written on the route status.
 	diagnostics := cfg.Diagnostics
 
-	logger.Info("resolved endpoints", "partition", key, "original", len(endpoints), "resolved", len(resolved))
+	logger.Debug("resolved endpoints", "partition", key, "original", len(endpoints), "resolved", len(resolved))
 
 	if err := readErrs.err(); err != nil || partitionRefsUndecided(routes, grpcRoutes, failedRefs, grpcFailedRefs) {
 		readErrs.markUndecided(diagnostics)
@@ -1078,6 +1139,7 @@ func (s *ProxySyncer) preparePush(
 		// A skip means every endpoint already holds this config, so the
 		// partition is healthy — clear any prior failure streak (#487).
 		target.consecutivePushFail = 0
+		target.consecutiveLostRace = 0
 
 		return preparedPush{cfg: cfg, cfgHash: cfgHash, diagnostics: diagnostics, skip: true}
 	}
@@ -1091,7 +1153,8 @@ func (s *ProxySyncer) preparePush(
 // push. delivered reports whether at least one endpoint accepted cfg. It does
 // NOT create the target on demand: RetainPartitions may have evicted the
 // partition during the push window, and resurrecting a dropped entry would
-// leave garbage in the map until the next retain pass.
+// leave garbage in the map until the next retain pass. It returns the
+// partition's run of superseded pushes as this record left it.
 func (s *ProxySyncer) recordPush(
 	inFlight *pushTarget,
 	key, authToken, cfgHash string,
@@ -1099,7 +1162,7 @@ func (s *ProxySyncer) recordPush(
 	resolved []string,
 	pushErr error,
 	delivered bool,
-) {
+) int {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
 
@@ -1109,7 +1172,7 @@ func (s *ProxySyncer) recordPush(
 
 	target, ok := s.targets[key]
 	if !ok {
-		return // evicted during the lock-free push window; do not resurrect
+		return 0 // evicted during the lock-free push window; do not resurrect
 	}
 
 	s.recordSeq++
@@ -1128,7 +1191,7 @@ func (s *ProxySyncer) recordPush(
 		// replica would stay stale until an unrelated change.
 		target.lastPushedHash = ""
 		target.lastPushedEndpoints = nil
-		target.consecutivePushFail++
+		target.recordFailure(errors.Is(pushErr, errPushSuperseded))
 
 		// A config some replica accepted is the partition's current document,
 		// so it becomes the replay source even though the push failed
@@ -1140,7 +1203,7 @@ func (s *ProxySyncer) recordPush(
 			target.cacheIfNewer(cfg)
 		}
 
-		return
+		return target.consecutiveLostRace
 	}
 
 	// Cache the successfully-pushed config so a partition resync can replay it
@@ -1153,9 +1216,30 @@ func (s *ProxySyncer) recordPush(
 	target.lastPushedToken = authToken
 	target.lastPushedEndpoints = make(map[string]struct{}, len(resolved))
 	target.consecutivePushFail = 0
+	target.consecutiveLostRace = 0
 
 	for _, endpoint := range resolved {
 		target.lastPushedEndpoints[endpoint] = struct{}{}
+	}
+
+	return 0
+}
+
+// recordFailure advances the failure streaks for a push that did not reach
+// every endpoint. A superseded push counts as a failure only once it has
+// recurred lostRaceEscalationThreshold times in a row. Caller must hold syncMu.
+func (t *pushTarget) recordFailure(superseded bool) {
+	if !superseded {
+		t.consecutiveLostRace = 0
+		t.consecutivePushFail++
+
+		return
+	}
+
+	t.consecutiveLostRace++
+
+	if t.consecutiveLostRace >= lostRaceEscalationThreshold {
+		t.consecutivePushFail++
 	}
 }
 
@@ -1295,10 +1379,17 @@ func (s *ProxySyncer) pushToEndpoints(
 ) (bool, error) {
 	results := s.push(ctx, cfg, resolved, authToken)
 
-	var pushErrors []error
+	var pushErrors, lostRaces []error
 
 	for _, result := range results {
-		if result.Err != nil {
+		switch {
+		case result.Err == nil:
+		case errors.Is(result.Err, proxy.ErrLostConfigPushRace):
+			logger.Debug("endpoint already holds a newer config; push abandoned",
+				"endpoint", result.Endpoint, "error", result.Err)
+
+			lostRaces = append(lostRaces, result.Err)
+		default:
 			logger.Error("failed to push config to endpoint",
 				"endpoint", result.Endpoint,
 				"error", result.Err,
@@ -1308,11 +1399,16 @@ func (s *ProxySyncer) pushToEndpoints(
 		}
 	}
 
-	delivered := len(pushErrors) < len(results)
+	delivered := len(pushErrors)+len(lostRaces) < len(results)
 
 	if len(pushErrors) > 0 {
 		return delivered, fmt.Errorf("failed to push config to %d/%d endpoints: %w",
-			len(pushErrors), len(resolved), errors.Join(pushErrors...))
+			len(pushErrors)+len(lostRaces), len(resolved), errors.Join(append(pushErrors, lostRaces...)...))
+	}
+
+	if len(lostRaces) > 0 {
+		return delivered, fmt.Errorf("%w (%d/%d endpoints): %w",
+			errPushSuperseded, len(lostRaces), len(resolved), errors.Join(lostRaces...))
 	}
 
 	logger.Info("successfully pushed proxy config",

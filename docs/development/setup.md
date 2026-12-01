@@ -28,7 +28,7 @@ go build -o bin/controller ./cmd/controller
 go test -v ./...
 
 # Run linter
-golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest
+make lint
 ```
 
 ## Building
@@ -79,7 +79,7 @@ The controller binary takes no credential environment variables. Cloudflare cred
 
 ```bash
 # Install Gateway API CRDs
-kubectl apply --filename https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.3/standard-install.yaml
+kubectl apply --filename https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
 
 # Create namespace
 kubectl create namespace cloudflare-tunnel-system
@@ -107,13 +107,10 @@ The project uses golangci-lint with strict configuration:
 
 ```bash
 # Run linter
-golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest
-
-# Run with timeout for CI
-golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest
+make lint
 
 # Auto-fix issues
-golangci-lint run --fix --build-tags e2e,conformance,envtest
+make lint-fix
 ```
 
 ### Key Linter Settings
@@ -179,7 +176,7 @@ Settings (`.vscode/settings.json`):
 ```json
 {
   "go.lintTool": "golangci-lint",
-  "go.lintFlags": ["--fast"],
+  "go.lintFlags": ["--fast-only"],
   "go.useLanguageServer": true,
   "gopls": {
     "ui.semanticTokens": true

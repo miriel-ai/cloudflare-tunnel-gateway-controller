@@ -33,7 +33,7 @@ git clone https://github.com/lexfrei/cloudflare-tunnel-gateway-controller.git
 cd cloudflare-tunnel-gateway-controller
 go mod download
 go build ./...
-golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest
+make lint
 ```
 
 ## Local CI Checks
@@ -42,7 +42,7 @@ Before pushing, run the checks for the files you changed. CI runs these checks a
 
 | Changed files | Required checks | Make target |
 | --- | --- | --- |
-| `*.go` | `go test -race ./...` and `golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest` | `make ci-go` |
+| `*.go` | `go test -race ./...` and `make lint` | `make ci-go` |
 | `api/v1alpha1/**` | `make generate`, committing the regenerated deepcopy code, chart CRDs and `docs/reference/api.md` | `make verify-generated` |
 | `charts/**` | `helm unittest`, `helm lint`, `./hack/chart-reuse-values.sh` and `make helm-docs`, which builds the helm-docs pinned in `hack/tools/go.mod`, committing the regenerated chart README | `make ci-helm` |
 | `**/*.md` | `markdownlint-cli2 '**/*.md'` and `./hack/check-doc-links.sh` | `make lint-md` runs markdownlint only |
@@ -59,8 +59,10 @@ type(scope): brief description
 
 Optional longer explanation.
 
-Co-Authored-By: Your Name <your@email.com>
+Signed-off-by: Your Name <your@email.com>
 ```
+
+Every commit needs a sign-off, and AI assistance is disclosed with one fixed trailer: the rules are in [Sign-off and AI Disclosure](https://github.com/lexfrei/cloudflare-tunnel-gateway-controller/blob/master/CONTRIBUTING.md#sign-off-and-ai-disclosure).
 
 ### Types
 
@@ -94,7 +96,7 @@ chore(deps): update controller-runtime to v0.24.0
 1. **Title**: Use conventional commit format
 2. **Description**: Fill out the PR template completely
 3. **Tests**: Add tests for new functionality
-4. **Linting**: Ensure `golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest` passes with no errors
+4. **Linting**: Ensure `make lint` passes with no errors
 5. **Documentation**: Update relevant docs
 6. **Review**: Address reviewer feedback
 
@@ -128,11 +130,13 @@ All linting errors must be fixed before merging:
 
 ```bash
 # Run linter
-golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest
+make lint
 
 # Auto-fix some issues
-golangci-lint run --fix --build-tags e2e,conformance,envtest
+make lint-fix
 ```
+
+The targets run `GOMEMLIMIT=8GiB golangci-lint run --timeout=15m --build-tags e2e,conformance,envtest`, the same limits as CI. A cold-cache run peaks near 17 GB unbounded and takes minutes, so a bare `golangci-lint run` has no memory bound and can be OOM-killed, and a `--timeout=5m` can expire; a timed-out run still prints `0 issues.` before the timeout error, so read the exit status, not that line.
 
 ### nolint Directives
 
