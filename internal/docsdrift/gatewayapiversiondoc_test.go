@@ -2,7 +2,6 @@ package docsdrift_test
 
 import (
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,7 +37,7 @@ func TestDocsPinnedGatewayAPIVersionMatchesVendored(t *testing.T) {
 // auditedGatewayAPIMinor is the Gateway API minor whose normative surface the
 // spec audit under docs/gateway-api/_spec-audit/ was last read against. It
 // moves by hand, never through Renovate.
-const auditedGatewayAPIMinor = "v1.6"
+const auditedGatewayAPIMinor = "v1.7"
 
 // TestVendoredGatewayAPIMinorHasBeenAudited stops an unattended Gateway API
 // minor bump. Patch releases pass through; a new minor can add or change
@@ -152,22 +151,20 @@ func scanInstallURLs(t *testing.T) []installURL {
 	root := findRepoRoot(t)
 
 	var found []installURL
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+	skip := func(path, name string) bool {
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			t.Fatalf("relativising %s: %v", path, relErr)
 		}
+
+		return skipWalkDir(name) || installURLUnpinned[filepath.ToSlash(rel)] != ""
+	}
+	err := walkRegularFiles(root, skip, func(path string) error {
 		rel, relErr := filepath.Rel(root, path)
 		if relErr != nil {
 			return fmt.Errorf("relativising %s: %w", path, relErr)
 		}
 		rel = filepath.ToSlash(rel)
-		if entry.IsDir() {
-			if skipWalkDir(entry.Name()) || installURLUnpinned[rel] != "" {
-				return fs.SkipDir
-			}
-
-			return nil
-		}
 
 		body, readErr := os.ReadFile(path)
 		if readErr != nil {
@@ -308,10 +305,7 @@ func TestNoRealInfrastructureHostnamesInFixtures(t *testing.T) {
 	}
 
 	for _, root := range roots {
-		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-			if walkErr != nil || entry.IsDir() {
-				return walkErr
-			}
+		err := walkRegularFiles(root, nil, func(path string) error {
 			body, readErr := os.ReadFile(path)
 			if readErr != nil {
 				return fmt.Errorf("reading %s: %w", path, readErr)

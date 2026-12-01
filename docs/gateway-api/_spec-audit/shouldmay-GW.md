@@ -1,6 +1,6 @@
 # Gateway type — SHOULD / SHOULD NOT and MAY tier audit
 
-Gateway API v1.6.2 (originally audited at v1.5.1, re-checked against the v1.6.2 keyword text, see `00-compliance-matrix.md` "Baseline refreshes since v1.5.1"; the v1.6.0 refresh's new GW-106 no-hostname-match MUST is a Core clause, out of scope for this SHOULD/MAY tier — see `rows-GW.md` GW-106), Gateway (`gateway_types.go`) clauses. Verified against actual code: `internal/controller/gateway_controller.go`, `internal/controller/listenerset_view.go`, `internal/listenermerge/merge.go`, `internal/config/resolver.go`, `internal/proxy/router.go`, `internal/routebinding/`. Architecture: status-only Gateway reconciler (v3), single in-process L7 proxy embedded in cloudflared (`OverrideProxy`), all tunnel traffic bypasses cloudflared native ingress; edge terminates TLS; no static IPs; one ingress document per tunnel, with the proxy matching each request to a listener by hostname, the port in `Host` and the scheme in `X-Forwarded-Proto`.
+Gateway API v1.7.0 for the rows the v1.6.3 → v1.7.0 diff touches or added, v1.6.2 for the rest (originally audited at v1.5.1, re-checked against the v1.6.2 keyword text, see `00-compliance-matrix.md` "Baseline refreshes since v1.5.1"; the v1.6.0 refresh's new GW-106 no-hostname-match MUST is a Core clause, out of scope for this SHOULD/MAY tier — see `rows-GW.md` GW-106), Gateway (`gateway_types.go`) clauses. Verified against actual code: `internal/controller/gateway_controller.go`, `internal/controller/listenerset_view.go`, `internal/listenermerge/merge.go`, `internal/config/resolver.go`, `internal/proxy/router.go`, `internal/routebinding/`. Architecture: status-only Gateway reconciler (v3), single in-process L7 proxy embedded in cloudflared (`OverrideProxy`), all tunnel traffic bypasses cloudflared native ingress; edge terminates TLS; no static IPs; one ingress document per tunnel, with the proxy matching each request to a listener by hostname, the port in `Host` and the scheme in `X-Forwarded-Proto`.
 
 ## TASK A — SHOULD / SHOULD NOT
 
@@ -21,10 +21,11 @@ Gateway API v1.6.2 (originally audited at v1.5.1, re-checked against the v1.6.2 
 | GW-83 | SHOULD | HONOURED-TESTED | Same as GW-82; `render_test.go` TestProxyDeployment_InfrastructureLabelsPropagate | Per-Gateway Pods carry the infra labels; vacuous on the shared plane, which has no Gateway-owned Pods. |
 | GW-84 | SHOULD | HONOURED-TESTED | `render/render.go` ResourceAnnotations on the same resources and Secrets as GW-82; same tests | Vacuous on the shared plane, as GW-82. |
 | GW-85 | SHOULD | HONOURED-TESTED | `gateway_controller.go` resolveGatewayConfig + handleResolveError → Accepted=False / InvalidParameters; `config/resolver_gateway.go` ErrInvalidParameters rejects missing/wrong-group/wrong-kind/garbled-token parametersRef; a valid ref provisions a per-Gateway proxy + tunnel (#479); tests `gateway_controller_pergateway_test.go`, `gatewayconfig_cel_envtest_test.go` | Covers referent-not-found, unsupported kind, and malformed-token paths, plus the now-implemented provisioning path. |
-| GW-86 | SHOULD | N-A | Reason AddressNotAssigned is never emitted; address is always assignable (tunnel CNAME, `gateway_controller.go` `updateStatus`) | The condition this clause governs is unreachable — addresses are auto-assigned and cannot fail to assign. Tied to GatewayStaticAddresses (exempt). |
-| GW-87 | SHOULD | HONOURED-TESTED | `gateway_controller.go` applyTopLevelGatewayConditions; test TestGatewayStatus_UnusableHostnameIsPrescriptive | The AddressNotUsable message names the requested hostname and the tunnel CNAME, and says how to fix the spec. |
+| GW-86 | SHOULD | HONOURED-TESTED | `gateway_addresses.go` unservedMessage; test TestGatewayStatus_UnservableRoutabilityIsPrescriptive | AddressNotAssigned is used when every spec.addresses entry asks for a routability the tunnel lacks; the message names the entries and the tunnel CNAME. |
+| GW-87 | SHOULD | HONOURED-TESTED | `gateway_addresses.go` unservedMessage; tests TestGatewayStatus_UnusableHostnameIsPrescriptive, TestGatewayStatus_UnservableRoutabilityIsPrescriptive | The message names each unserved entry and the tunnel CNAME, and says how to fix the spec. |
 | GW-104 | SHOULD | N-A | internal/listenermerge/merge.go `annotateOverlappingTLS` detects hostnames only | Binds only a controller that detects both overlap reasons; this one detects overlapping hostnames (GW-101) and not overlapping certificates (GW-102), so OverlappingHostnames is the only reason it sets. |
 | GW-114 | SHOULD | N-A | apiserver object-name validation | Advice to whoever names a Gateway (RFC 1035, at most 63 characters); nothing for the controller to do. A longer name is truncated where it becomes a label value (`render.GatewayLabelValue`). Added in the v1.6.2 sync. |
+| GW-117 | SHOULD | N-A | internal/routebinding/filters.go `ListenerFiltersSet` | Experimental channel; no listener filter runs, a listener with one is refused, so no filter can modify `Host`. |
 
 ## TASK B — MAY (inventory)
 
@@ -42,6 +43,7 @@ Gateway API v1.6.2 (originally audited at v1.5.1, re-checked against the v1.6.2 
 | GW-63 | OMITTED-INTENTIONAL | FrontendTLSValidation exempt (`conformance_test.go` `exemptFeatures` SupportGatewayFrontendClientCertificateValidation) | Frontend client-cert validation not supported (edge-terminated). |
 | GW-68 | OMITTED-INTENTIONAL | Same as GW-63 | Multiple CA cert attachment is implementation-specific; frontend validation unsupported. |
 | GW-102 | OMITTED-INTENTIONAL | OverlappingTLSConfig overlapping-certificate detection not implemented | The MAY half of the GW-101/102 pair. The edge terminates TLS with its own certificate, so listener certificates never reach a client and their overlap affects nothing. |
+| GW-117 | N-A | as the SHOULD row | No filter runs. |
 
 ## Cross-checks against rows-GW.md
 

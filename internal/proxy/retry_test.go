@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/proxy"
+	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/testnet"
 )
 
 // failingBackend answers status for the first failures hits, then 200 "ok".
@@ -44,7 +45,7 @@ func failingBackend(t *testing.T, failures int32, status int) (*httptest.Server,
 	return backend, &hits
 }
 
-func retryHandler(t *testing.T, backendURL string, retry *proxy.RouteRetry, timeouts *proxy.RouteTimeouts) *proxy.Handler {
+func retryHandler(t *testing.T, backendURL string, retry *proxy.RouteRetry, timeouts *proxy.RouteTimeouts, opts ...proxy.HandlerOption) *proxy.Handler {
 	t.Helper()
 
 	router := proxy.NewRouter()
@@ -58,7 +59,7 @@ func retryHandler(t *testing.T, backendURL string, retry *proxy.RouteRetry, time
 		}},
 	}))
 
-	return proxy.NewHandler(router)
+	return proxy.NewHandler(router, opts...)
 }
 
 func serve(handler http.Handler, method, body string) *httptest.ResponseRecorder {
@@ -192,38 +193,38 @@ func TestRetry_OversizedBodyIsSentOnceIntact(t *testing.T) {
 	assert.Equal(t, int64(len(large)), received.Load(), "the single attempt must carry the whole body")
 }
 
-func TestRetry_ConnectionErrorIsRetried(t *testing.T) {
+// TestRetry_ZeroAttemptsDisablesRetries pins the Gateway API rule that an
+// explicit attempts of 0 disables retries: a listed status code and a
+// connection that could not be established both end the request after one
+// attempt.
+func TestRetry_ZeroAttemptsDisablesRetries(t *testing.T) {
 	t.Parallel()
 
-	var hits atomic.Int32
+	backend, hits := failingBackend(t, 1, http.StatusInternalServerError)
 
-	backend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		if hits.Add(1) == 1 {
-			conn, _, err := http.NewResponseController(writer).Hijack()
-			if err == nil {
-				_ = conn.Close()
-			}
+	rec := serve(retryHandler(t, backend.URL, &proxy.RouteRetry{Codes: []int{500}}, nil), http.MethodGet, "")
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, int32(1), hits.Load(), "a listed status code must not be retried")
 
-			return
-		}
+	handler, reg := retryMetricsHandler(t,
+		proxy.BackendRef{URL: testnet.RefusedURL(t), Weight: 1, Protocol: proxy.BackendProtocolHTTP},
+		&proxy.RouteRetry{})
 
-		_, _ = io.WriteString(writer, "ok")
-	}))
-	t.Cleanup(backend.Close)
-
-	rec := serve(retryHandler(t, backend.URL, &proxy.RouteRetry{Attempts: 1}, nil), http.MethodPost, "x")
-
-	assert.Equal(t, http.StatusOK, rec.Code)
-	assert.Equal(t, int32(2), hits.Load())
+	rec = serve(handler, http.MethodGet, "")
+	assert.Equal(t, http.StatusBadGateway, rec.Code)
+	assert.Zero(t, gatherValue(t, reg, retriesMetric, map[string]string{}), "a refused connection must not be retried")
 }
 
-func TestRetry_BackendTimeoutIsRetried(t *testing.T) {
+// TestRetry_BackendTimeoutIsNotRetried pins that an attempt cut at
+// timeouts.backendRequest is not retried: the deadline starts once the
+// request has been sent, so the backend may be acting on it.
+func TestRetry_BackendTimeoutIsNotRetried(t *testing.T) {
 	t.Parallel()
 
-	var hits atomic.Int32
+	var stalled atomic.Bool
 
 	backend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
-		if hits.Add(1) == 1 {
+		if !stalled.Swap(true) {
 			select {
 			case <-req.Context().Done():
 			case <-time.After(2 * time.Second):
@@ -236,14 +237,17 @@ func TestRetry_BackendTimeoutIsRetried(t *testing.T) {
 	}))
 	t.Cleanup(backend.Close)
 
+	reg := prometheus.NewRegistry()
+
 	start := time.Now()
 	rec := serve(retryHandler(t, backend.URL,
-		&proxy.RouteRetry{Attempts: 1},
+		&proxy.RouteRetry{Attempts: 2},
 		&proxy.RouteTimeouts{Request: 5 * time.Second, Backend: 100 * time.Millisecond},
+		proxy.WithMetrics(proxy.NewMetrics(reg)),
 	), http.MethodGet, "")
 
-	assert.Equal(t, http.StatusOK, rec.Code)
-	assert.Equal(t, int32(2), hits.Load())
+	assert.Equal(t, http.StatusGatewayTimeout, rec.Code, "a retry would have reached the answering backend")
+	assert.Zero(t, gatherValue(t, reg, retriesMetric, map[string]string{}))
 	assert.Less(t, time.Since(start), time.Second, "the stalled attempt must be cut at the backend timeout")
 }
 
@@ -550,27 +554,6 @@ func TestRetry_UnknownLengthBodyStreamsWithoutWaiting(t *testing.T) {
 	}
 }
 
-func TestRetry_ExhaustedConnectionErrorsAnswer502(t *testing.T) {
-	t.Parallel()
-
-	var hits atomic.Int32
-
-	backend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
-
-		conn, _, err := http.NewResponseController(writer).Hijack()
-		if err == nil {
-			_ = conn.Close()
-		}
-	}))
-	t.Cleanup(backend.Close)
-
-	rec := serve(retryHandler(t, backend.URL, &proxy.RouteRetry{Attempts: 1}, nil), http.MethodPost, "x")
-
-	assert.Equal(t, http.StatusBadGateway, rec.Code)
-	assert.Equal(t, int32(2), hits.Load())
-}
-
 // TestRetry_StalledDiscardedBodyDoesNotBlockRetry pins that a retriable
 // response whose body never finishes is closed, not drained, so the next
 // attempt is not held hostage by it. Both a body of unknown length and one
@@ -642,26 +625,6 @@ func TestRetry_RequestTimeoutDuringBackoff(t *testing.T) {
 	assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
 	assert.Equal(t, int32(1), hits.Load(), "the budget ran out during the first backoff")
 	assert.Less(t, time.Since(start), time.Second)
-}
-
-func TestRetry_EveryAttemptTimesOut(t *testing.T) {
-	t.Parallel()
-
-	var hits atomic.Int32
-
-	backend := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
-		hits.Add(1)
-		<-req.Context().Done()
-	}))
-	t.Cleanup(backend.Close)
-
-	rec := serve(retryHandler(t, backend.URL,
-		&proxy.RouteRetry{Attempts: 2},
-		&proxy.RouteTimeouts{Backend: 50 * time.Millisecond},
-	), http.MethodGet, "")
-
-	assert.Equal(t, http.StatusGatewayTimeout, rec.Code)
-	assert.Equal(t, int32(3), hits.Load())
 }
 
 func TestRetry_UnknownLengthSmallBodyIsReplayed(t *testing.T) {
@@ -826,8 +789,7 @@ func TestRetry_MislengthBodyFailsBeforeAnyAttempt(t *testing.T) {
 func TestRetry_RetriesAreCounted(t *testing.T) {
 	t.Parallel()
 
-	closed := httptest.NewServer(http.NotFoundHandler())
-	closed.Close()
+	refused := testnet.RefusedURL(t)
 
 	failing, _ := failingBackend(t, 2, http.StatusInternalServerError)
 
@@ -837,7 +799,7 @@ func TestRetry_RetriesAreCounted(t *testing.T) {
 		reason     string
 	}{
 		{name: "listed status code", backendURL: failing.URL, reason: "status"},
-		{name: "transport error", backendURL: closed.URL, reason: "dial"},
+		{name: "transport error", backendURL: refused, reason: "dial"},
 	}
 
 	for _, tt := range tests {
@@ -933,11 +895,12 @@ func TestRetry_InformationalFromAbandonedAttemptIsDropped(t *testing.T) {
 	assert.Equal(t, []string{"103 </attempt-2>"}, hints, "only the answering attempt's hints may reach the client")
 }
 
-// TestRetry_ResetAfterHeadWithOpenStreamIsRetried covers a tunnel GET whose
-// stream is still open when the backend drops the connection after reading
-// the request head. The transport returns only once its probe read of the
-// body ends, so the empty stream the edge then closes is replayed.
-func TestRetry_ResetAfterHeadWithOpenStreamIsRetried(t *testing.T) {
+// TestRetry_ListedStatusWithOpenStreamIsRetriedOnceStreamCloses covers a
+// tunnel GET whose stream is still open when the backend answers a listed
+// status after reading only the request head. The transport's probe read of
+// the body is then still waiting, so the retry waits for it: the empty stream
+// the edge then closes is replayed.
+func TestRetry_ListedStatusWithOpenStreamIsRetriedOnceStreamCloses(t *testing.T) {
 	t.Parallel()
 
 	var hits atomic.Int32
@@ -946,8 +909,12 @@ func TestRetry_ResetAfterHeadWithOpenStreamIsRetried(t *testing.T) {
 
 	backend := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		if hits.Add(1) == 1 {
-			conn, _, err := http.NewResponseController(writer).Hijack()
+			// Hijacked so the server does not wait for the unfinished body
+			// before answering.
+			conn, buf, err := http.NewResponseController(writer).Hijack()
 			if err == nil {
+				_, _ = buf.WriteString("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				_ = buf.Flush()
 				_ = conn.Close()
 			}
 
@@ -960,7 +927,7 @@ func TestRetry_ResetAfterHeadWithOpenStreamIsRetried(t *testing.T) {
 	}))
 	t.Cleanup(backend.Close)
 
-	handler := retryHandler(t, backend.URL, &proxy.RouteRetry{Attempts: 1}, nil)
+	handler := retryHandler(t, backend.URL, &proxy.RouteRetry{Codes: []int{500}, Attempts: 1}, nil)
 
 	bodyReader, bodyWriter := io.Pipe()
 	t.Cleanup(func() { _ = bodyWriter.Close() })
@@ -985,7 +952,7 @@ func TestRetry_ResetAfterHeadWithOpenStreamIsRetried(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, fake.Status())
 	assert.Equal(t, "ok", string(fake.Body()))
-	assert.Equal(t, int32(2), hits.Load())
+	assert.Eventually(t, func() bool { return hits.Load() == 2 }, 2*time.Second, 10*time.Millisecond)
 }
 
 // TestRetry_AttemptsThatAreNotRetriedAreNotCounted pins that the retry counter

@@ -57,13 +57,13 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout PR code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27.4'
           # cache: true caches BOTH the module cache (~/go/pkg/mod) and the
@@ -113,15 +113,21 @@ jobs:
         # release. The action also persists ~/.cache/golangci-lint
         # automatically when version is pinned (see action docs).
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        # A run without a warm cache peaks near 17 GB unbounded, more than
+        # the 16 GB runner has, and the runner dies mid-step. The soft limit
+        # keeps it near 9 GB at the cost of extra GC time, which a 5m
+        # timeout no longer covers.
+        env:
+          GOMEMLIMIT: 8GiB
         with:
-          version: v2.14.0
+          version: v2.15.0
           # --build-tags makes the linter compile the tag-gated test packages
           # (test/e2e, test/conformance, envtest suites) that a plain run
           # silently skips. Issue #402.
-          args: --timeout=5m --build-tags e2e,conformance,envtest
+          args: --timeout=15m --build-tags e2e,conformance,envtest
 
       - name: markdownlint
-        uses: DavidAnson/markdownlint-cli2-action@696eb3f2509270d7b882d2aa68347bc676e7af34 # v25
+        uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25
         with:
           globs: '**/*.md'
 
@@ -148,7 +154,7 @@ jobs:
       # actionlint is built from source below, so the toolchain that builds it
       # is pinned here rather than left to whatever the runner image ships.
       - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27.4'
           cache: false
@@ -211,7 +217,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: '1.27.4'
           # cache: true caches BOTH the module cache (~/go/pkg/mod) and
@@ -283,8 +289,8 @@ jobs:
     name: Build and Push (${{ matrix.component }}/${{ matrix.arch }})
     needs: [security, lint, lint-workflows, test, registry-probe]
     runs-on: ${{ matrix.runner }}
-    # Covers the build and both push attempts, each of which has its own
-    # timeout below.
+    # Covers the build, the publishing steps and their status, each of which
+    # has its own timeout below.
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -322,72 +328,116 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       # Built whether or not ttl.sh takes uploads, so the Containerfile is
-      # checked either way. The push steps below rebuild from this builder's
-      # cache, so their time is the push alone.
+      # checked either way. The image goes to a local OCI layout: the push
+      # below uploads that layout as it is and cannot build, so the
+      # continue-on-error on it hides a registry failure, a missing crane or
+      # a missing build digest, and never a build failure.
       - name: Build
+        id: build
         timeout-minutes: 30
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           file: ./${{ matrix.file }}
           platforms: ${{ matrix.platform }}
-          outputs: type=cacheonly
+          outputs: type=oci,dest=/tmp/layout,tar=false
           cache-from: type=gha,scope=build-${{ matrix.component }}-${{ matrix.arch }}
           cache-to: type=gha,scope=build-${{ matrix.component }}-${{ matrix.arch }},mode=max
           build-args: |
             VERSION=pr-${{ github.event.pull_request.number }}
             REVISION=${{ github.event.pull_request.head.sha }}
 
-      # ttl.sh is an anonymous ephemeral registry that intermittently drops
-      # blob writes ("error writing layer blob: not_found"), failing the leg
-      # after a clean build. Tolerate one transient push failure with a
-      # duplicate step: the first attempt is continue-on-error and the retry
-      # only runs when the first attempt failed. Issue #423. Each attempt has
-      # its own timeout, so a push that stalls fails long before the job does.
-      - name: Push to ttl.sh by digest
-        id: push
+      - name: Install crane
         if: needs.registry-probe.outputs.publish == 'true'
         continue-on-error: true
-        timeout-minutes: 10
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          file: ./${{ matrix.file }}
-          platforms: ${{ matrix.platform }}
-          outputs: type=image,name=${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=build-${{ matrix.component }}-${{ matrix.arch }}
-          build-args: |
-            VERSION=pr-${{ github.event.pull_request.number }}
-            REVISION=${{ github.event.pull_request.head.sha }}
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          # renovate: datasource=docker depName=gcr.io/go-containerregistry/crane
+          CRANE_IMAGE="gcr.io/go-containerregistry/crane:v0.22.1@sha256:1f968817b95790bed063f71175aa6b8ff879fa17064020415f3e18bb6e6a36e1"
+          docker create --name crane-tmp "${CRANE_IMAGE}"
+          sudo docker cp crane-tmp:/ko-app/crane /usr/local/bin/crane
+          docker rm crane-tmp
+          crane version
 
-      - name: Push to ttl.sh by digest (retry)
-        id: push-retry
-        if: needs.registry-probe.outputs.publish == 'true' && steps.push.outcome == 'failure'
-        timeout-minutes: 10
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          file: ./${{ matrix.file }}
-          platforms: ${{ matrix.platform }}
-          outputs: type=image,name=${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=build-${{ matrix.component }}-${{ matrix.arch }}
-          build-args: |
-            VERSION=pr-${{ github.event.pull_request.number }}
-            REVISION=${{ github.event.pull_request.head.sha }}
-
-      - name: Export digest
+      # ttl.sh is an anonymous ephemeral registry that drops a write now and
+      # then and goes slow for hours, so publishing is best-effort: a failed
+      # push is reported as this leg's status, never as a red check. Two
+      # attempts of at most 370 s, one probe round of at most 95 s and one
+      # pause of at most 30 s: 865 s.
+      - name: Push to ttl.sh by digest
+        id: publish
         if: needs.registry-probe.outputs.publish == 'true'
+        continue-on-error: true
+        timeout-minutes: 16
+        env:
+          IMAGE: ${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Build reported no digest (got '${DIGEST}')"; exit 1; }
+          PUBLISH_ATTEMPT_TIMEOUT=360 PUBLISH_LABEL="crane push" \
+            hack/publish.sh "${IMAGE}" crane push /tmp/layout "${IMAGE}@${DIGEST}"
+
+      # A hung push logs nothing, which leaves open whether ttl.sh stalled
+      # starting the upload or receiving the blob. Time both calls on a
+      # throwaway repository, on the failure path only.
+      - name: Time ttl.sh upload calls after a failed push
+        if: needs.registry-probe.outputs.publish == 'true' && steps.publish.outputs.status != 'published'
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          set -uo pipefail
+          base="https://ttl.sh"
+          repo="cf-tunnel-gateway-probe"
+          fmt='http=%{http_code} connect=%{time_connect}s first-byte=%{time_starttransfer}s total=%{time_total}s'
+
+          echo "$(date -u +%T) POST /v2/${repo}/blobs/uploads/"
+          curl --silent --max-time 60 --request POST --dump-header /tmp/upload-headers \
+            --output /dev/null --write-out "${fmt}\n" "${base}/v2/${repo}/blobs/uploads/"
+          location="$(tr -d '\r' < /tmp/upload-headers | awk 'tolower($1) == "location:" {print $2}')"
+          if [[ -z "${location}" ]]; then
+            echo "$(date -u +%T) no upload location returned; starting the upload is what fails"
+            exit 0
+          fi
+          [[ "${location}" == /* ]] && location="${base}${location}"
+          [[ "${location}" == *\?* ]] && sep='&' || sep='?'
+
+          blob="upload probe ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ matrix.component }}-${{ matrix.arch }}"
+          digest="sha256:$(printf '%s' "${blob}" | sha256sum | cut -d' ' -f1)"
+          echo "$(date -u +%T) PUT ${#blob}-byte blob"
+          curl --silent --max-time 60 --request PUT --output /dev/null \
+            --header 'Content-Type: application/octet-stream' --data-binary "${blob}" \
+            --write-out "${fmt}\n" "${location}${sep}digest=${digest}"
+          echo "$(date -u +%T) done"
+
+      - name: Record publish status
+        id: status
+        env:
+          UNIT: ${{ matrix.component }}-${{ matrix.arch }}
+          PROBE: ${{ needs.registry-probe.outputs.publish }}
+          STATUS: ${{ steps.publish.outputs.status }}
+        run: hack/publish-status.sh record "${UNIT}" "${PROBE}" "${STATUS}"
+
+      - name: Upload publish status
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: publish-status-${{ matrix.component }}-${{ matrix.arch }}
+          path: /tmp/publish-status/*
+          if-no-files-found: error
+          retention-days: 1
+
+      # Only what was pushed: merge-manifests assembles a list out of these.
+      - name: Export digest
+        if: steps.status.outputs.status == 'published'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           mkdir -p /tmp/digests
-          if [[ "${{ steps.push.outcome }}" == "success" ]]; then
-            digest="${{ steps.push.outputs.digest }}"
-          else
-            digest="${{ steps.push-retry.outputs.digest }}"
-          fi
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "/tmp/digests/${DIGEST#sha256:}"
 
       - name: Upload digest
-        if: needs.registry-probe.outputs.publish == 'true'
+        if: steps.status.outputs.status == 'published'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: digests-${{ matrix.component }}-${{ matrix.arch }}
@@ -400,6 +450,8 @@ jobs:
     name: Merge Manifests (${{ matrix.component }})
     runs-on: ubuntu-latest
     needs: [registry-probe, build-and-push]
+    # The manifest push below gives up within 12 minutes, the read-back after
+    # it within 5.
     timeout-minutes: 20
     # The two legs are independent, and whether both fail the same way is the
     # first thing to know when one does.
@@ -412,13 +464,19 @@ jobs:
           - component: proxy
             image: ttl.sh/cf-tunnel-gateway-proxy
     steps:
-      # Only for hack/verify-manifest-children.sh, which the reference export
-      # below runs; nothing else in this job reads the checkout.
+      # Only for the hack/ scripts the steps below run; nothing else in this
+      # job reads the checkout.
       - name: Checkout code
-        if: needs.registry-probe.outputs.publish == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           sparse-checkout: hack
+
+      - name: Download per-arch publish status
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: publish-status-${{ matrix.component }}-*
+          path: /tmp/legs
+          merge-multiple: true
 
       - name: Download digests
         if: needs.registry-probe.outputs.publish == 'true'
@@ -432,54 +490,47 @@ jobs:
         if: needs.registry-probe.outputs.publish == 'true'
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
+      # A list is assembled only out of both arches: when a leg did not push,
+      # its reason becomes this component's, and nothing is pushed. Otherwise
+      # two attempts of at most 250 s, one probe round of at most 95 s and one
+      # pause of at most 30 s: 625 s.
       - name: Create manifest list and push
+        id: publish
         if: needs.registry-probe.outputs.publish == 'true'
-        working-directory: /tmp/digests
-        timeout-minutes: 8
+        continue-on-error: true
+        timeout-minutes: 12
+        env:
+          COMPONENT: ${{ matrix.component }}
+          IMAGE: ${{ matrix.image }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
 
-          PR_NUMBER="${{ github.event.pull_request.number }}"
-          IMAGE_NAME="${{ matrix.image }}"
-          TAG="pr-${PR_NUMBER}-1d"
+          for arch in amd64 arm64; do
+            leg="$(cat "/tmp/legs/${COMPONENT}-${arch}" 2>/dev/null || echo failed:error)"
+            if [[ "${leg}" != "published" ]]; then
+              echo "::warning::The ${arch} image was not pushed (${leg}), so no ${COMPONENT} manifest list is pushed"
+              echo "status=${leg}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+
           # pr-N-1d is a human alias that later runs overwrite. The run-scoped
           # tag is narrower -- nothing in this repo's CI writes it twice -- but
           # ttl.sh is unauthenticated and the run id is public, so it is not a
           # name only this job can write. What it resolves to is checked in
           # `Export image reference` rather than trusted.
-          RUN_TAG="pr-${PR_NUMBER}-run-${{ github.run_id }}"
-
-          # Build image references array
-          images=()
-          for digest_file in *; do
-            [[ -f "$digest_file" ]] || continue
-            images+=("${IMAGE_NAME}@sha256:${digest_file}")
-          done
-
-          # Create multi-arch manifest. The push to ttl.sh can drop writes
-          # transiently (issue #423), so retry a couple of times before
-          # failing the job.
-          ok=0
-          for attempt in 1 2 3; do
-            if timeout 120 docker buildx imagetools create \
-              --tag "${IMAGE_NAME}:${TAG}" \
-              --tag "${IMAGE_NAME}:${RUN_TAG}" \
-              "${images[@]}"; then
-              ok=1
-              break
-            fi
-            if [[ "${attempt}" -lt 3 ]]; then
-              echo "imagetools create failed (attempt ${attempt}); retrying in 5s..."
-              sleep 5
-            fi
-          done
-          [[ "${ok}" -eq 1 ]]
+          hack/push-manifest-list.sh "${IMAGE}" /tmp/digests \
+            "pr-${PR_NUMBER}-1d" "pr-${PR_NUMBER}-run-${RUN_ID}"
 
       # The tag this job just wrote is mutable and anonymous -- anyone can
       # overwrite it on ttl.sh. Publish the manifest-list digest so local
       # verification can address the image by content instead.
       - name: Export image reference
-        if: needs.registry-probe.outputs.publish == 'true'
+        id: export
+        if: needs.registry-probe.outputs.publish == 'true' && steps.publish.outputs.status == 'published'
+        continue-on-error: true
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -505,8 +556,25 @@ jobs:
           echo "${ref}" > "/tmp/refs/${{ matrix.component }}.ref"
           docker buildx imagetools inspect "${ref}"
 
+      - name: Record publish status
+        id: status
+        env:
+          UNIT: ${{ matrix.component }}
+          PROBE: ${{ needs.registry-probe.outputs.publish }}
+          STATUS: ${{ steps.publish.outputs.status }}
+          READ_BACK: ${{ steps.export.outcome }}
+        run: hack/publish-status.sh record "${UNIT}" "${PROBE}" "${STATUS}" "${READ_BACK}"
+
+      - name: Upload publish status
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: publish-status-${{ matrix.component }}
+          path: /tmp/publish-status/*
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Upload image reference
-        if: needs.registry-probe.outputs.publish == 'true'
+        if: steps.status.outputs.status == 'published'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: image-ref-${{ matrix.component }}
@@ -515,7 +583,7 @@ jobs:
           retention-days: 1
 
       - name: Generate build summary
-        if: needs.registry-probe.outputs.publish == 'true'
+        if: steps.status.outputs.status == 'published'
         run: |
           PR_NUMBER="${{ github.event.pull_request.number }}"
           IMAGE_TAG="${{ matrix.image }}:pr-${PR_NUMBER}-1d"
@@ -542,10 +610,6 @@ jobs:
             echo "> on ttl.sh's own schedule. Re-run this workflow to republish it."
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Note that nothing was published
-        if: needs.registry-probe.outputs.publish != 'true'
-        run: echo "ttl.sh was not accepting uploads, so no ${{ matrix.component }} manifest was pushed." >> "$GITHUB_STEP_SUMMARY"
-
   # Lint and test Helm chart
   lint-chart:
     name: Lint Chart
@@ -558,15 +622,15 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
           # renovate: datasource=github-releases depName=helm/helm
           version: 'v4.3.2'
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: '3.15.0'
+          python-version: '3.15.2'
 
       - name: Set up chart-testing
         uses: ./.github/actions/setup-chart-testing
@@ -580,18 +644,18 @@ jobs:
           # Disable it explicitly — the flag is needed for the source type,
           # not because the plugin is unsigned.
           # renovate: datasource=github-releases depName=helm-unittest/helm-unittest
-          HELM_UNITTEST_VERSION="v1.2.1"
+          HELM_UNITTEST_VERSION="v1.3.0"
           helm plugin install https://github.com/helm-unittest/helm-unittest.git \
             --version "${HELM_UNITTEST_VERSION}" --verify=false
 
           # JSON schema validator
           # renovate: datasource=pypi depName=check-jsonschema
-          CHECK_JSONSCHEMA_VERSION="0.38.2"
+          CHECK_JSONSCHEMA_VERSION="0.40.0"
           pip install "check-jsonschema==${CHECK_JSONSCHEMA_VERSION}"
 
           # Artifact Hub CLI, extracted from the upstream image.
           # renovate: datasource=docker depName=artifacthub/ah
-          AH_IMAGE="artifacthub/ah:v1.23.0@sha256:e5d2a2cdef85aac4928e8176ffaad24746c5fe961d64ff6856f7222957095356"
+          AH_IMAGE="artifacthub/ah:v1.24.0@sha256:97a90dba76f9cf550f0f93187222505ba104e3af72ab4a7bbe63b370aebaa6e7"
           docker create --name ah-tmp "${AH_IMAGE}"
           sudo docker cp ah-tmp:/usr/local/bin/ah /usr/local/bin/ah
           docker rm ah-tmp
@@ -680,7 +744,7 @@ jobs:
         uses: ./.github/actions/validate-helm-docs
 
       - name: Run Markdownlint
-        uses: DavidAnson/markdownlint-cli2-action@696eb3f2509270d7b882d2aa68347bc676e7af34 # v25
+        uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25
         with:
           globs: 'charts/**/*.md'
 
@@ -695,7 +759,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
         with:
           # renovate: datasource=github-releases depName=helm/helm
           version: 'v4.3.2'
@@ -829,37 +893,41 @@ jobs:
           # Show package info
           ls -lh -- *.tgz
 
+      # Best-effort like the image pushes: two attempts of at most 130 s, one
+      # probe round of at most 95 s and one pause of at most 30 s: 385 s.
       - name: Push chart to ttl.sh
+        id: publish
         if: needs.registry-probe.outputs.publish == 'true'
+        continue-on-error: true
         timeout-minutes: 8
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          CHART_PKG="cloudflare-tunnel-gateway-controller-0.0.0-pr.${PR_NUMBER}-1d.tgz"
+          PUBLISH_ATTEMPT_TIMEOUT=120 PUBLISH_LABEL="helm push" \
+            hack/publish.sh ttl.sh/cloudflare-tunnel-gateway-controller helm push "${CHART_PKG}" oci://ttl.sh
 
-          PR_NUMBER="${{ github.event.pull_request.number }}"
-          CHART_VERSION="0.0.0-pr.${PR_NUMBER}-1d"
-          CHART_PKG="cloudflare-tunnel-gateway-controller-${CHART_VERSION}.tgz"
+      - name: Record publish status
+        id: status
+        env:
+          PROBE: ${{ needs.registry-probe.outputs.publish }}
+          STATUS: ${{ steps.publish.outputs.status }}
+        run: hack/publish-status.sh record chart "${PROBE}" "${STATUS}"
 
-          # Push to ttl.sh OCI registry. ttl.sh drops writes transiently
-          # (issue #423), so retry a couple of times before failing the job.
-          ok=0
-          for attempt in 1 2 3; do
-            if timeout 120 helm push "${CHART_PKG}" oci://ttl.sh; then
-              ok=1
-              break
-            fi
-            if [[ "${attempt}" -lt 3 ]]; then
-              echo "helm push failed (attempt ${attempt}); retrying in 5s..."
-              sleep 5
-            fi
-          done
-          [[ "${ok}" -eq 1 ]]
-
-          echo "Chart pushed to: oci://ttl.sh/cloudflare-tunnel-gateway-controller:${CHART_VERSION}"
+      - name: Upload publish status
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: publish-status-chart
+          path: /tmp/publish-status/*
+          if-no-files-found: error
+          retention-days: 1
 
       # The commit rides along with the chart so a consumer can bind the
-      # artifact to the revision it was built from.
+      # artifact to the revision it was built from. Kept whether or not ttl.sh
+      # took the chart: --use-ci-images deploys this artifact, not the pushed
+      # copy, and refuses a run whose images were not published.
       - name: Assemble chart bundle
-        if: needs.registry-probe.outputs.publish == 'true'
         run: |
           set -euo pipefail
 
@@ -871,7 +939,6 @@ jobs:
           echo "${{ github.event.pull_request.head.sha }}" > /tmp/bundle/head-sha.txt
 
       - name: Upload chart bundle artifact
-        if: needs.registry-probe.outputs.publish == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ci-chart-bundle
@@ -880,7 +947,7 @@ jobs:
           retention-days: 1
 
       - name: Generate chart summary
-        if: needs.registry-probe.outputs.publish == 'true'
+        if: steps.status.outputs.status == 'published'
         run: |
           PR_NUMBER="${{ github.event.pull_request.number }}"
           CHART_VERSION="0.0.0-pr.${PR_NUMBER}-1d"
@@ -899,15 +966,4 @@ jobs:
             echo "> **Note:** The \`-1d\` suffix sets no lifetime -- ttl.sh reads one"
             echo "> only from a tag that is entirely a duration. This run also attaches"
             echo "> the packaged chart as an artifact, kept for one day."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Note that nothing was published
-        if: needs.registry-probe.outputs.publish != 'true'
-        run: |
-          {
-            echo "## Not published"
-            echo ""
-            echo "ttl.sh was not accepting uploads when this run checked, so the images and"
-            echo "the chart were built but not pushed. Re-run this workflow once ttl.sh"
-            echo "accepts uploads again to publish them."
           } >> "$GITHUB_STEP_SUMMARY"

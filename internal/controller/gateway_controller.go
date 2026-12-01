@@ -5,6 +5,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -195,7 +196,7 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 
-	logger.Info("reconciling gateway", "name", gateway.Name, "namespace", gateway.Namespace)
+	logger.V(logging.DebugV).Info("reconciling gateway", "name", gateway.Name, "namespace", gateway.Namespace)
 
 	// Deletion path for v3-managed Gateways without a legacy finalizer: nothing
 	// to do (proxy lifecycle is managed by the Helm chart, not per-Gateway).
@@ -914,8 +915,9 @@ func (r *GatewayReconciler) updateStatus(
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		// Get fresh copy of the gateway to avoid conflict errors
 		var freshGateway gatewayv1.Gateway
+		// A Gateway deleted since the reconcile read it has no status to write.
 		if err := r.Get(ctx, gatewayKey, &freshGateway); err != nil {
-			return errors.Wrap(err, "failed to get fresh gateway")
+			return errors.Wrap(client.IgnoreNotFound(err), "failed to get fresh gateway")
 		}
 
 		// Skip if a newer reconcile already advanced this Gateway's status past
@@ -958,20 +960,16 @@ func (r *GatewayReconciler) updateStatus(
 			return nil
 		}
 
-		if err := r.Status().Update(ctx, &freshGateway); err != nil {
-			return errors.Wrap(err, "failed to update gateway status")
-		}
-
-		return nil
+		return updateStatusUnlessGone(ctx, r.Client, &freshGateway, "gateway")
 	})
 
 	return errors.Wrap(errors.Join(err, countErr, mergeErr, certErr), "updating gateway status")
 }
 
 // applyTopLevelGatewayConditions computes and writes the Gateway-level
-// Accepted, Programmed, and ResolvedRefs (client cert) conditions for the
-// happy path. A client certificate that could not be read keeps its previous
-// ResolvedRefs condition and is returned as an error.
+// Accepted, Programmed, AddressesAssigned and ResolvedRefs (client cert)
+// conditions for the happy path. A client certificate that could not be read
+// keeps its previous ResolvedRefs condition and is returned as an error.
 func (r *GatewayReconciler) applyTopLevelGatewayConditions(
 	ctx context.Context,
 	gateway *gatewayv1.Gateway,
@@ -1010,46 +1008,36 @@ func (r *GatewayReconciler) applyTopLevelGatewayConditions(
 		programmed = r.perGatewayProgrammedCondition(ctx, gateway, now)
 	}
 
-	if requested, unusable := unusableHostnameAddress(gateway, tunnelHostname); unusable {
+	// Only a Gateway none of whose entries is served goes unprogrammed: GEP-5093
+	// (gateway-api v1.7.0, "Full and Partially Accepted Address Entry
+	// Semantics") asks for a partly served one to be programmed with the
+	// addresses it has, and AddressesAssigned reports the rest.
+	assignment := assignSpecAddresses(gateway, tunnelHostname)
+	if assignment.noneServed() {
 		programmed.Status = metav1.ConditionFalse
-		programmed.Reason = string(gatewayv1.GatewayReasonAddressNotUsable)
-		programmed.Message = truncateMessage(fmt.Sprintf("spec.addresses requests hostname %q, "+
-			"but this Gateway is reachable only at %s; request that hostname, or leave the value empty",
-			requested, tunnelHostname))
+		programmed.Reason = assignment.programmedReason()
+		programmed.Message = assignment.unservedMessage(tunnelHostname)
 	}
 
 	// Accepted judges only the Gateway's own listeners, while an attached
 	// ListenerSet's entries are served as listeners of this Gateway; the
 	// count was written earlier in the same status pass.
-	if accepted.Status == metav1.ConditionFalse && !hasAttachedListenerSets(gateway) {
+	refused := accepted.Status == metav1.ConditionFalse && !hasAttachedListenerSets(gateway)
+	if refused {
 		programmed.Status = metav1.ConditionFalse
 		programmed.Reason = string(gatewayv1.GatewayReasonInvalid)
 		programmed.Message = accepted.Message
 	}
 
-	applyGatewayConditions(&gateway.Status.Conditions, []metav1.Condition{
-		accepted,
-		programmed,
-	}, buildClientCertResolvedRefsCondition(gateway.Generation, now, clientCertErr))
+	applyGatewayConditions(&gateway.Status.Conditions, []metav1.Condition{accepted, programmed},
+		gatewayAddressesAssigned(gateway, refused, accepted.Message, tunnelHostname, now),
+		buildClientCertResolvedRefsCondition(gateway.Generation, now, clientCertErr))
 
 	return transientClientCertError(clientCertErr)
 }
 
 func hasAttachedListenerSets(gateway *gatewayv1.Gateway) bool {
 	return gateway.Status.AttachedListenerSets != nil && *gateway.Status.AttachedListenerSets > 0
-}
-
-// unusableHostnameAddress returns the first Hostname value in spec.addresses
-// other than the tunnel hostname. An empty value asks the implementation to
-// assign one, and the tunnel hostname is what it assigns.
-func unusableHostnameAddress(gateway *gatewayv1.Gateway, tunnelHostname string) (string, bool) {
-	for _, address := range gateway.Spec.Addresses {
-		if address.Value != "" && address.Value != tunnelHostname {
-			return address.Value, true
-		}
-	}
-
-	return "", false
 }
 
 // transientClientCertError returns err when it is a client certificate read
@@ -1230,6 +1218,7 @@ func (r *GatewayReconciler) buildOneListenerStatus(
 
 	acceptedCondition := buildListenerAcceptedCondition(listener.Protocol, gateway.Generation, now)
 	refuseInvalidNamespaceSelector(&acceptedCondition, listener.AllowedRoutes)
+	refuseListenerFilters(&acceptedCondition, listener.Filters)
 	programmedCondition := buildListenerProgrammedCondition(gateway.Generation, now, &resolvedRefsCondition, &acceptedCondition)
 
 	conditions := []metav1.Condition{acceptedCondition, programmedCondition, resolvedRefsCondition}
@@ -1319,6 +1308,7 @@ func gatewayStatusStale(reconciledGen int64, gateway *gatewayv1.Gateway) bool {
 		string(gatewayv1.GatewayConditionAccepted),
 		string(gatewayv1.GatewayConditionProgrammed),
 		string(gatewayv1.GatewayConditionResolvedRefs),
+		string(gatewayv1.GatewayConditionAddressesAssigned),
 	) {
 		return true
 	}
@@ -1343,8 +1333,9 @@ func (r *GatewayReconciler) setConfigErrorStatus(
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		// Get fresh copy of the gateway to avoid conflict errors
 		var freshGateway gatewayv1.Gateway
+		// A Gateway deleted since the reconcile read it has no status to write.
 		if err := r.Get(ctx, gatewayKey, &freshGateway); err != nil {
-			return errors.Wrap(err, "failed to get fresh gateway")
+			return errors.Wrap(client.IgnoreNotFound(err), "failed to get fresh gateway")
 		}
 
 		// Skip if a newer reconcile already advanced this Gateway's status past
@@ -1387,6 +1378,7 @@ func (r *GatewayReconciler) setConfigErrorStatus(
 
 		applyGatewayConditions(&freshGateway.Status.Conditions,
 			configErrorGatewayConditions(freshGateway.Generation, now, errMsg, reasons),
+			gatewayAddressesAssigned(&freshGateway, true, errMsg, "", now),
 			buildClientCertResolvedRefsCondition(freshGateway.Generation, now, clientCertErr))
 
 		if err := r.applyConfigErrorListenerStatuses(ctx, &freshGateway, now, errMsg, reasons.listener); err != nil {
@@ -1397,11 +1389,7 @@ func (r *GatewayReconciler) setConfigErrorStatus(
 			return nil
 		}
 
-		if err := r.Status().Update(ctx, &freshGateway); err != nil {
-			return errors.Wrap(err, "failed to update gateway status")
-		}
-
-		return nil
+		return updateStatusUnlessGone(ctx, r.Client, &freshGateway, "gateway")
 	})
 
 	return errors.Wrap(errors.Join(err, certErr), "failed to update gateway status after retries")
@@ -1663,7 +1651,7 @@ func (r *GatewayReconciler) countRouteOnGateway(
 			continue
 		}
 
-		for _, listenerName := range bindingResult.MatchedListeners {
+		for _, listenerName := range slices.Concat(bindingResult.MatchedListeners, bindingResult.RefusedListeners) {
 			if !counted[listenerName] {
 				counted[listenerName] = true
 				result[listenerName]++
@@ -2208,6 +2196,25 @@ func refuseInvalidNamespaceSelector(accepted *metav1.Condition, allowedRoutes *g
 	accepted.Message = listenerMsgInvalidNamespaceSelector
 }
 
+// listenerMsgFilters names the field that keeps a listener from serving.
+const listenerMsgFilters = "filters (pre-routing listener filters) are not supported by this controller, " +
+	"so the listener admits no route"
+
+// refuseListenerFilters marks an otherwise accepted listener not Accepted
+// when it carries pre-routing filters. The proxy runs none of them, and
+// serving the listener without them would bypass them, so it admits no
+// route. UnsupportedValue is the reason the Gateway API defines for a field
+// value the implementation does not support; Programmed follows with Invalid.
+func refuseListenerFilters(accepted *metav1.Condition, filters *gatewayv1.ListenerFilters) {
+	if accepted.Status != metav1.ConditionTrue || !routebinding.ListenerFiltersSet(filters) {
+		return
+	}
+
+	accepted.Status = metav1.ConditionFalse
+	accepted.Reason = string(gatewayv1.ListenerReasonUnsupportedValue)
+	accepted.Message = listenerMsgFilters
+}
+
 // servableListenerProtocol is the single source of truth for the per-listener
 // Accepted condition, the Gateway-level ListenersNotValid aggregation below and
 // the conflict exemption in listenermerge.
@@ -2217,10 +2224,10 @@ func servableListenerProtocol(protocol gatewayv1.ProtocolType) bool {
 
 // gatewayInvalidListeners summarises, across a Gateway's own listeners, how
 // many are invalid: conflicted (named in conflicted), a protocol this
-// controller cannot serve, or an allowedRoutes namespace selector that does
-// not parse. Per the Gateway API spec (gateway_types.go), a Gateway holding
-// any invalid listener is marked ListenersNotValid, and one holding no valid
-// listener at all is Accepted=False. Returns (any invalid, all invalid, the
+// controller cannot serve, an allowedRoutes namespace selector that does not
+// parse, or pre-routing filters. Per the Gateway API spec (gateway_types.go),
+// a Gateway holding any invalid listener is marked ListenersNotValid, and one
+// holding no valid listener at all is Accepted=False. Returns (any invalid, all invalid, the
 // message naming the causes present and the listeners still accepted).
 func gatewayInvalidListeners(
 	listeners []gatewayv1.Listener,
@@ -2230,7 +2237,7 @@ func gatewayInvalidListeners(
 		return false, false, ""
 	}
 
-	invalid, unsupported, badSelector := 0, 0, 0
+	invalid, unsupported, badSelector, filtered := 0, 0, 0, 0
 
 	var conflictedNames, acceptedNames []string
 
@@ -2244,6 +2251,9 @@ func gatewayInvalidListeners(
 			invalid++
 		case routebinding.NamespaceSelectorInvalid(listeners[i].AllowedRoutes):
 			badSelector++
+			invalid++
+		case routebinding.ListenerFiltersSet(listeners[i].Filters):
+			filtered++
 			invalid++
 		default:
 			acceptedNames = append(acceptedNames, string(listeners[i].Name))
@@ -2265,6 +2275,10 @@ func gatewayInvalidListeners(
 		causes = append(causes, "one or more listeners have an invalid allowedRoutes.namespaces.selector")
 	}
 
+	if filtered > 0 {
+		causes = append(causes, "one or more listeners set filters, which this controller does not support")
+	}
+
 	if invalid > 0 && len(acceptedNames) > 0 {
 		causes = append(causes, "accepted listeners: "+strings.Join(acceptedNames, ", "))
 	}
@@ -2275,9 +2289,9 @@ func gatewayInvalidListeners(
 // gatewayAcceptedCondition builds the Gateway-level Accepted condition. The
 // default is Accepted=True/Accepted; it is downgraded to ListenersNotValid when
 // the Gateway holds conflicted own listeners, listeners whose protocol this
-// controller cannot serve, or listeners whose allowedRoutes namespace
-// selector does not parse, and to Accepted=False when no listener is valid at
-// all (gateway_types.go).
+// controller cannot serve, listeners whose allowedRoutes namespace selector
+// does not parse, or listeners with pre-routing filters, and to
+// Accepted=False when no listener is valid at all (gateway_types.go).
 func gatewayAcceptedCondition(
 	gwView *gatewayListenerView,
 	gateway *gatewayv1.Gateway,

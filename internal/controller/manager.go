@@ -30,6 +30,7 @@ import (
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/cfmetrics"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/config"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/hostnameownership"
+	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/logging"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/render"
 )
 
@@ -151,6 +152,9 @@ type Config struct {
 	// (--ws-idle-timeout). Empty leaves the proxy binary's own default, which
 	// is what the shared plane gets when the chart value is empty too.
 	WSIdleTimeout string
+	// ProxyLogLevel is the log level rendered onto per-Gateway data planes
+	// (--proxy-log-level). Empty leaves the proxy binary's own default, info.
+	ProxyLogLevel string
 	// MirrorMaxInFlight is the per-filter mirror dispatch limit rendered onto
 	// per-Gateway data planes (--mirror-max-in-flight). Zero leaves the proxy
 	// binary's own default.
@@ -290,6 +294,11 @@ func Run(ctx context.Context, cfg *Config) error {
 
 	proxyEndpoints = qualifyProxyEndpoints(proxyEndpoints, cfg.ClusterDomain)
 
+	_, levelErr := logging.ParseLevel(cfg.ProxyLogLevel)
+	if levelErr != nil {
+		return errors.Wrap(levelErr, "--proxy-log-level")
+	}
+
 	mgrOptions := ctrl.Options{
 		Metrics: server.Options{
 			BindAddress: cfg.MetricsAddr,
@@ -365,6 +374,11 @@ func Run(ctx context.Context, cfg *Config) error {
 
 	logInstalledSchemaGaps(ctx, mgr.GetAPIReader(), logger)
 
+	clusterTrustBundlesServed, err := detectClusterTrustBundles(mgr, logger)
+	if err != nil {
+		return err
+	}
+
 	// Create metrics collector and register with controller-runtime
 	metricsCollector := cfmetrics.NewCollector(ctrlMetrics.Registry)
 
@@ -409,15 +423,8 @@ func Run(ctx context.Context, cfg *Config) error {
 		return err
 	}
 
-	if gatewayInfraReconciler == nil {
-		logger.Info("per-Gateway data planes disabled; Gateways requesting one are refused")
-
-		// A plane rendered BEFORE the feature was disabled cannot be torn
-		// down any more and keeps serving its last-pushed routes — the
-		// operator must hear about each one (see addLeftoverPlaneWarning).
-		if err := addLeftoverPlaneWarning(mgr, cfg.ControllerName); err != nil {
-			return err
-		}
+	if err := announceDisabledPlanes(mgr, logger, cfg.ControllerName, gatewayInfraReconciler == nil); err != nil {
+		return err
 	}
 
 	// Create shared route syncer for unified HTTP and GRPC route synchronization
@@ -452,7 +459,7 @@ func Run(ctx context.Context, cfg *Config) error {
 	}
 
 	// Create proxy syncer for L7 proxy config push (mandatory in v3)
-	proxySyncer := initProxySyncer(cfg, proxyEndpoints, configTLS, mgr.GetClient(), baseLogger, logger)
+	proxySyncer := initProxySyncer(cfg, proxyEndpoints, configTLS, clusterTrustBundlesServed, mgr.GetClient(), baseLogger, logger)
 	proxySyncer.ViewStore = viewStore
 
 	if err := addSharedLeafIssuer(mgr, configTLS, baseLogger); err != nil {
@@ -468,6 +475,8 @@ func Run(ctx context.Context, cfg *Config) error {
 		ProxyEndpoints: proxyEndpoints,
 		Recorder:       mgr.GetEventRecorder("httproute-controller"),
 		ViewStore:      viewStore,
+
+		ClusterTrustBundlesServed: clusterTrustBundlesServed,
 	}
 
 	// A newly-rendered per-Gateway data plane needs an initial config push to
@@ -502,6 +511,8 @@ func Run(ctx context.Context, cfg *Config) error {
 		TunnelProtocol: cfg.TunnelProtocol,
 		Recorder:       mgr.GetEventRecorder("grpcroute-controller"),
 		ViewStore:      viewStore,
+
+		ClusterTrustBundlesServed: clusterTrustBundlesServed,
 	}
 
 	if err := grpcRouteReconciler.SetupWithManager(mgr); err != nil {
@@ -531,7 +542,7 @@ func Run(ctx context.Context, cfg *Config) error {
 		return err
 	}
 
-	if err := setupStatusReconcilers(mgr, cfg.ControllerName); err != nil {
+	if err := setupStatusReconcilers(mgr, cfg.ControllerName, clusterTrustBundlesServed); err != nil {
 		return err
 	}
 
@@ -623,6 +634,26 @@ func setupProxyEndpointReconciler(
 	return nil
 }
 
+// detectClusterTrustBundles decides once, at startup, whether BackendTLSPolicy
+// CA references to a ClusterTrustBundle can resolve. A discovery failure stops
+// the start, so the pod restarts and asks again instead of running without the
+// feature until its next restart.
+func detectClusterTrustBundles(mgr ctrl.Manager, logger logr.Logger) (bool, error) {
+	served, err := clusterTrustBundleServed(mgr.GetRESTMapper())
+	if err != nil {
+		return false, err
+	}
+
+	if served {
+		logger.Info("ClusterTrustBundle API certificates.k8s.io/v1 is served: BackendTLSPolicy may reference ClusterTrustBundles")
+	} else {
+		logger.Info("ClusterTrustBundle API certificates.k8s.io/v1 is not served: BackendTLSPolicy references " +
+			"to ClusterTrustBundles stay unresolved until the controller restarts on a cluster that serves it")
+	}
+
+	return served, nil
+}
+
 // initProxySyncer creates a ProxySyncer. Starting v3 the L7 proxy is the
 // mandatory data plane, so the sanitised proxyEndpoints list MUST be
 // non-empty; callers validate that up-front and fail the controller
@@ -633,6 +664,7 @@ func initProxySyncer(
 	cfg *Config,
 	proxyEndpoints []string,
 	configTLS *configTLSSetup,
+	clusterTrustBundlesServed bool,
 	k8sClient client.Client,
 	baseLogger *slog.Logger,
 	logger logr.Logger,
@@ -646,6 +678,10 @@ func initProxySyncer(
 
 	if configTLS != nil {
 		syncerOpts = append(syncerOpts, WithConfigAPIAuthority(configTLS.authority))
+	}
+
+	if clusterTrustBundlesServed {
+		syncerOpts = append(syncerOpts, WithClusterTrustBundles())
 	}
 
 	return NewProxySyncer(
@@ -727,6 +763,22 @@ func parseLabelSelector(selectorStr string) (*metav1.LabelSelector, error) {
 // the write RBAC the renders need, and the reconciler's HPA informer would
 // need a list/watch the slimmed-down ClusterRole no longer carries —
 // GatewayReconciler refuses opted-in Gateways with a clear condition instead.
+// announceDisabledPlanes logs that per-Gateway data planes are disabled and
+// arms the leftover-plane warning; it does nothing when they are enabled. Kept
+// out of Run, which is at its cognitive-complexity limit (gocognit).
+func announceDisabledPlanes(mgr ctrl.Manager, logger logr.Logger, controllerName string, disabled bool) error {
+	if !disabled {
+		return nil
+	}
+
+	logger.Info("per-Gateway data planes disabled; Gateways requesting one are refused")
+
+	// A plane rendered BEFORE the feature was disabled cannot be torn
+	// down any more and keeps serving its last-pushed routes — the
+	// operator must hear about each one (see addLeftoverPlaneWarning).
+	return addLeftoverPlaneWarning(mgr, controllerName)
+}
+
 func setupGatewayInfraReconciler(
 	mgr ctrl.Manager,
 	cfg *Config,
@@ -758,6 +810,7 @@ func setupGatewayInfraReconciler(
 			ProxyImage:         cfg.ProxyImage,
 			TunnelProtocol:     cfg.TunnelProtocol,
 			WSIdleTimeout:      cfg.WSIdleTimeout,
+			LogLevel:           cfg.ProxyLogLevel,
 			MirrorMaxInFlight:  cfg.MirrorMaxInFlight,
 			ConfigAPIPort:      cfg.ProxyConfigAPIPort,
 			AllowXOriginalHost: cfg.ProxyAllowXOriginalHost,

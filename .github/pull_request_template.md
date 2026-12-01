@@ -13,8 +13,8 @@ Brief description of what this PR does and why.
 ## Testing
 
 - [ ] All tests pass locally (`go test ./...`)
-- [ ] Linters pass locally (`golangci-lint run --timeout=5m --build-tags e2e,conformance,envtest`)
-- [ ] Markdown linting passes (`markdownlint **/*.md`)
+- [ ] Linters pass locally (`make lint`)
+- [ ] Markdown linting passes (`markdownlint-cli2 '**/*.md'`)
 - [ ] Manual testing completed (if applicable)
 
 ## Documentation
@@ -26,6 +26,7 @@ Brief description of what this PR does and why.
 ## Checklist
 
 - [ ] Commit messages follow semantic format (`type(scope): description`)
+- [ ] Every commit is signed off and discloses AI assistance per [Sign-off and AI Disclosure](https://github.com/lexfrei/cloudflare-tunnel-gateway-controller/blob/master/CONTRIBUTING.md#sign-off-and-ai-disclosure)
 - [ ] No secrets or credentials in code
 - [ ] Breaking changes documented (if any)
 - [ ] Related issues referenced (if any)

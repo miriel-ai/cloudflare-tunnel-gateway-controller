@@ -38,9 +38,10 @@ The Gateway resource is fully processed. Listeners are used for route binding, s
 | `spec.listeners[].hostname` | Yes | Routes must have intersecting hostnames; a request is served only by routes on the most specific listener that matches its host, port and scheme ([listener isolation](limitations.md#listener-isolation)) |
 | `spec.listeners[].tls` | Yes | `certificateRefs` validated with ReferenceGrant support, never served: clients get the Cloudflare edge certificate |
 | `spec.listeners[].allowedRoutes` | Yes | Namespace (Same/All/Selector) and kind filtering. A kind's `group` defaults to `gateway.networking.k8s.io` only when omitted; an explicit `""` is the core group, which serves no route kinds, so that entry is reported as `InvalidRouteKinds` and admits nothing |
+| `spec.listeners[].filters` | No | Experimental channel; a listener with any pre-routing filter is refused (`Accepted=False`, `UnsupportedValue`) and serves no route, see [limitations](limitations.md#pre-routing-listener-filters-are-refused) |
 | `spec.tls.backend.clientCertificateRef` | Yes | `kubernetes.io/tls` Secret only; same-namespace or via ReferenceGrant; presented during backend TLS handshake **only** when the target Service has a BackendTLSPolicy (no client cert is sent over plaintext) |
 | `spec.tls.frontend` | No | Refused: a Gateway that sets it is `Accepted=False, Reason=Invalid` and none of its routes is served, because clients complete TLS with the Cloudflare edge ([client certificate validation](limitations.md#client-certificate-validation-spectlsfrontend-is-refused)) |
-| `spec.addresses` | Partial | Only the tunnel CNAME; other hostnames report `AddressNotUsable`, other types `UnsupportedAddress` |
+| `spec.addresses` | Partial | Only the tunnel CNAME with the default routability; other entries are reported through `AddressesAssigned`, other types refuse the Gateway (`UnsupportedAddress`) ([details](limitations.md#specaddresses-accepts-only-the-tunnel-hostname)) |
 | `spec.infrastructure.parametersRef` | Yes | Opts the Gateway into a dedicated data plane (`GatewayConfig`, group `cf.k8s.lex.la`): its own proxy and tunnel. A GatewayClassConfig can name a default GatewayConfig for Gateways without one; an explicit ref replaces it |
 | `spec.infrastructure.labels` / `.annotations` | Yes | Propagated to the rendered per-Gateway resources, generated Secrets and pod template |
 
@@ -74,9 +75,9 @@ All HTTPRoute matching and filter behavior is performed by the in-process L7 pro
 | `spec.rules[].backendRefs[].namespace` | Yes | Cross-namespace refs require ReferenceGrant (keyed on the backend group/kind) |
 | `spec.rules[].backendRefs[].port` | Yes | Service / ServiceImport port; ignored for ExternalBackend (its `spec.port` wins) |
 | `spec.rules[].backendRefs[].weight` | Yes | True weighted traffic splitting across backends |
-| `spec.rules[].backendRefs[].filters` | Yes | Per-backend filters applied after rule-level filters |
+| `spec.rules[].backendRefs[].filters` | Yes | Per-backend filters, URLRewrite included, applied after rule-level filters and only to requests sent to that backend |
 | `spec.rules[].timeouts` | Yes | Per-rule request and backend timeouts |
-| `spec.rules[].retry` | Yes | Experimental channel; see [Retries](limitations.md#retries) |
+| `spec.rules[].retry` | Yes | Needs Gateway API CRDs v1.7.0 or newer, or the Experimental channel; see [Retries](limitations.md#retries) |
 
 ### Backend Protocol (`appProtocol`)
 
@@ -152,7 +153,7 @@ gRPC method matching maps to paths as follows:
 
 !!! note "Conformance runs through an edge-routing gRPC client"
 
-    The upstream Gateway API gRPC conformance tests dial the Gateway address (`*.cfargotunnel.com`) directly, and that hostname resolves to Cloudflare's ULA range, which is not externally routable. The suite allows injecting a custom gRPC client, so the conformance run supplies one that dials the Cloudflare edge instead — the same approach the HTTP suite already uses via a custom `RoundTripper`. `GRPCExactMethodMatching`, `GRPCRouteHeaderMatching`, `GRPCRouteNamedRule`, `GRPCRouteListenerHostnameMatching`, and `GRPCRouteWeight` all run this way (the run pins the `http2` tunnel transport, since gRPC trailers do not survive QUIC). gRPC routing is additionally validated end-to-end by the in-house e2e suite against a real tunnel.
+    The upstream Gateway API gRPC conformance tests dial the Gateway address (`*.cfargotunnel.com`) directly, and that hostname resolves to Cloudflare's ULA range, which is not externally routable. The suite allows injecting a custom gRPC client, so the conformance run supplies one that dials the Cloudflare edge instead — the same approach the HTTP suite already uses via a custom `RoundTripper`. `GRPCExactMethodMatching`, `GRPCRouteHeaderMatching`, `GRPCRouteNamedRule`, `GRPCRouteListenerHostnameMatching`, `GRPCRouteWeight`, and `GRPCRouteRequestHeaderModifier` all run this way (the run pins the `http2` tunnel transport, since gRPC trailers do not survive QUIC). gRPC routing is additionally validated end-to-end by the in-house e2e suite against a real tunnel.
 
 ## ReferenceGrant
 
@@ -210,15 +211,18 @@ True weighted traffic splitting across multiple backends is performed by the in-
 | Type | Status | Reason | Description |
 | --- | --- | --- | --- |
 | `Accepted` | `True` | `Accepted` | Gateway accepted by controller |
-| `Accepted` | `True` or `False` | `ListenersNotValid` | One or more own listeners are invalid (they conflict and carry `Conflicted=True`, use an unsupported protocol, or have an `allowedRoutes.namespaces.selector` that is missing or does not parse); `False` only when no listener is valid. The message names the conflicted listeners and the accepted ones |
+| `Accepted` | `True` or `False` | `ListenersNotValid` | One or more own listeners are invalid (they conflict and carry `Conflicted=True`, use an unsupported protocol, have an `allowedRoutes.namespaces.selector` that is missing or does not parse, or set `filters`); `False` only when no listener is valid. The message names the conflicted listeners and the accepted ones |
 | `Accepted` | `False` | `InvalidParameters` | The configuration the Gateway depends on cannot be used: its GatewayClass `parametersRef` or `GatewayClassConfig` is missing or invalid, the managed GatewayClasses disagree on `parametersRef`, its `spec.infrastructure.parametersRef` cannot be resolved, the default GatewayConfig its class names is missing from its namespace, a dedicated data plane has no proxy image, or its connector token claims a tunnel another Gateway holds or Cloudflare does not confirm. The message names the cause |
 | `Accepted` | `False` | `DataPlaneQuotaExceeded` | The namespace is at its cap of dedicated data planes (`Programmed=False, NoResources`) |
 | `Accepted` | `False` | `UnsupportedAddress` | `spec.addresses` holds an address type other than `Hostname` |
 | `Accepted` | `False` | `Invalid` | `spec.tls.frontend` is set ([client certificate validation](limitations.md#client-certificate-validation-spectlsfrontend-is-refused)) |
-| `Programmed` | `True` | `Programmed` | Gateway configured. On the shared plane it is set whenever the Gateway is accepted, or has no valid listener of its own but an attached ListenerSet, and `spec.addresses` asks for no other hostname; a dedicated plane also needs a ready proxy replica ([details](limitations.md#programmed-on-the-shared-plane-does-not-track-the-proxy)) |
+| `Programmed` | `True` | `Programmed` | Gateway configured. On the shared plane it is set whenever the Gateway is accepted, or has no valid listener of its own but an attached ListenerSet, and the tunnel serves at least one `spec.addresses` entry if there are any; a dedicated plane also needs a ready proxy replica ([details](limitations.md#programmed-on-the-shared-plane-does-not-track-the-proxy)) |
 | `Programmed` | `False` | `Pending` | The dedicated data plane has no ready proxy replica yet |
-| `Programmed` | `False` | `AddressNotUsable` | `spec.addresses` requests a hostname other than the tunnel CNAME; the Gateway stays `Accepted` and is served at the CNAME |
+| `Programmed` | `False` | `AddressNotUsable` | No `spec.addresses` entry is served and one requests a hostname other than the tunnel CNAME; the Gateway stays `Accepted` and is served at the CNAME |
+| `Programmed` | `False` | `AddressNotAssigned` | No `spec.addresses` entry is served, because each asks for a `routability` the tunnel lacks |
 | `Programmed` | `False` | `Invalid` / `NoResources` | The Gateway is `Accepted=False` for any of the reasons above (`NoResources` for the data-plane cap); with `ListenersNotValid` only while no ListenerSet is attached |
+| `AddressesAssigned` | `True` | `AddressesAssigned` | The Gateway has the tunnel CNAME, and every `spec.addresses` entry, if any, is served by it |
+| `AddressesAssigned` | `False` | `PartiallyAssigned` / `NotAssigned` | Some or all `spec.addresses` entries cannot be served; the message names them. `NotAssigned` whenever the Gateway is refused, also when it keeps its address, unless it serves an attached ListenerSet |
 | `ResolvedRefs` | `False` | `InvalidClientCertificateRef` / `RefNotPermitted` | `spec.tls.backend.clientCertificateRef` cannot be used, or crosses namespaces without a ReferenceGrant |
 
 ### Gateway Listener Conditions
@@ -228,6 +232,7 @@ True weighted traffic splitting across multiple backends is performed by the in-
 | `Accepted` | `True` | `Accepted` | Listener accepted |
 | `Accepted` | `False` | `HostnameConflict` / `ProtocolConflict` | Listener conflicts with another listener of the Gateway on the same port. Every listener of a conflicting set is refused; none wins. A listener whose protocol is not served (`TCP`, `TLS`, `UDP`) is refused as `UnsupportedProtocol` instead and conflicts with no other listener |
 | `Accepted` | `False` | `UnsupportedValue` | `allowedRoutes.namespaces.from` is `Selector` and the selector is missing or does not parse, so the listener admits no route. The message says the selector is invalid without quoting it |
+| `Accepted` | `False` | `UnsupportedValue` | `filters.requests` lists a pre-routing filter, which this controller does not run, so the listener admits no route ([details](limitations.md#pre-routing-listener-filters-are-refused)) |
 | `Programmed` | `True` | `Programmed` | Listener programmed |
 | `Programmed` | `False` | `Invalid` | Listener has unresolved references, or is not `Accepted` |
 | `Programmed` | `False` | `HostnameConflict` / `ProtocolConflict` | Listener conflicts with another listener of the Gateway |
