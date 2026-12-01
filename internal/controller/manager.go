@@ -423,15 +423,8 @@ func Run(ctx context.Context, cfg *Config) error {
 		return err
 	}
 
-	if gatewayInfraReconciler == nil {
-		logger.Info("per-Gateway data planes disabled; Gateways requesting one are refused")
-
-		// A plane rendered BEFORE the feature was disabled cannot be torn
-		// down any more and keeps serving its last-pushed routes — the
-		// operator must hear about each one (see addLeftoverPlaneWarning).
-		if err := addLeftoverPlaneWarning(mgr, cfg.ControllerName); err != nil {
-			return err
-		}
+	if err := announceDisabledPlanes(mgr, logger, cfg.ControllerName, gatewayInfraReconciler == nil); err != nil {
+		return err
 	}
 
 	// Create shared route syncer for unified HTTP and GRPC route synchronization
@@ -770,6 +763,22 @@ func parseLabelSelector(selectorStr string) (*metav1.LabelSelector, error) {
 // the write RBAC the renders need, and the reconciler's HPA informer would
 // need a list/watch the slimmed-down ClusterRole no longer carries —
 // GatewayReconciler refuses opted-in Gateways with a clear condition instead.
+// announceDisabledPlanes logs that per-Gateway data planes are disabled and
+// arms the leftover-plane warning; it does nothing when they are enabled. Kept
+// out of Run, which is at its cognitive-complexity limit (gocognit).
+func announceDisabledPlanes(mgr ctrl.Manager, logger logr.Logger, controllerName string, disabled bool) error {
+	if !disabled {
+		return nil
+	}
+
+	logger.Info("per-Gateway data planes disabled; Gateways requesting one are refused")
+
+	// A plane rendered BEFORE the feature was disabled cannot be torn
+	// down any more and keeps serving its last-pushed routes — the
+	// operator must hear about each one (see addLeftoverPlaneWarning).
+	return addLeftoverPlaneWarning(mgr, controllerName)
+}
+
 func setupGatewayInfraReconciler(
 	mgr ctrl.Manager,
 	cfg *Config,
