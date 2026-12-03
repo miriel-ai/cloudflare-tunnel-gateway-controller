@@ -58,7 +58,7 @@ This fork builds its own images from the `miriel` branch with
 
 ### Upstream sync
 
-[`upstream-sync.yaml`](.github/workflows/upstream-sync.yaml) (weekly, and on dispatch) fast-forwards `master` to `lexfrei/cloudflare-tunnel-gateway-controller` and, when `miriel` lacks upstream commits, opens a PR from `master` into `miriel`. Merge that PR with a merge commit. The job never force-pushes and refuses to touch a `master` that has diverged from upstream.
+Upstream sync runs daily from miriel-infra's fork-sync job (MIR-2548).
 
 ## L7 Proxy
 
