@@ -478,3 +478,24 @@ tests:
       - equal:
           path: 'spec.ingress[0].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]'
           value: ilm-system
+
+  # A numeric- or boolean-looking namespace is a valid DNS label; it must render
+  # as a YAML string or Kubernetes rejects the object.
+  - it: a numeric-looking namespaceOverride renders as a string
+    template: role-secrets.yaml
+    set:
+      namespaceOverride: "123"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      perGatewayDataPlanes:
+        enabled: false
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: "123"
+        documentIndex: 0
+      - equal:
+          path: subjects[0].namespace
+          value: "123"
+        documentIndex: 1

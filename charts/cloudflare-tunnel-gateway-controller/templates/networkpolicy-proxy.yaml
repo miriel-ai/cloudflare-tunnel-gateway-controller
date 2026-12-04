@@ -2,7 +2,7 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  namespace: {{ include "cf-tunnel-gw-ctrl.namespace" . }}
+  namespace: {{ include "cf-tunnel-gw-ctrl.namespace" . | quote }}
   name: {{ include "cf-tunnel-gw-ctrl.proxyFullname" . }}
   labels:
     {{- include "cf-tunnel-gw-ctrl.proxyLabels" . | nindent 4 }}
@@ -29,7 +29,7 @@ spec:
         # run there. A separate list entry would be OR'd and admit both.
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{ (include "cf-tunnel-gw-ctrl.namespace" .) }}
+              kubernetes.io/metadata.name: {{ include "cf-tunnel-gw-ctrl.namespace" . | quote }}
           podSelector:
             matchLabels:
               {{- include "cf-tunnel-gw-ctrl.selectorLabels" . | nindent 14 }}

@@ -60,7 +60,7 @@ App Version: {{ .Chart.AppVersion }}
   📋 GatewayClassConfig: Configuration is managed via GatewayClassConfig CRD.
 {{- if .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.name }}
      Ensure your Cloudflare credentials Secret exists:
-       kubectl get secret {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.name }} -n {{ (include "cf-tunnel-gw-ctrl.namespace" .) }}
+       kubectl get secret {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.name }} -n {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.namespace | default (include "cf-tunnel-gw-ctrl.namespace" .) }}
 {{- else }}
      No Cloudflare credentials Secret is referenced (no-API mode): the
      shared data plane makes no Cloudflare API calls and its tunnel's

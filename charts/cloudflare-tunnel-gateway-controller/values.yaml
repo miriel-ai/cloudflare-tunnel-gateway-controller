@@ -85,12 +85,13 @@ perGatewayDataPlanes:
   # leftover plane, which keeps serving its last-pushed routes — the
   # controller logs an Error for each one it finds at startup.
   enabled: true
-  # -- (list) Namespaces, beyond the release namespace, the controller may
-  # read Secrets in when `enabled` is false: Cloudflare credentials Secrets
-  # kept outside the release namespace, Gateway listener/backend-TLS
+  # -- (list) Namespaces, beyond the chart namespace (`namespaceOverride`, else
+  # the release namespace), the controller may read Secrets in when `enabled`
+  # is false: Cloudflare credentials Secrets kept outside the chart namespace,
+  # Gateway listener/backend-TLS
   # certificateRefs, and BackendTLSPolicy CA Secrets. Each gets a read-only
   # Role + RoleBinding, and the controller's Secret cache is restricted to
-  # this list plus the release namespace (a Secret read outside it fails
+  # this list plus the chart namespace (a Secret read outside it fails
   # closed). Ignored when `enabled` is true — Secret access is cluster-wide
   # then. The namespace of `gatewayClassConfig.cloudflareCredentialsSecretRef`
   # is included automatically.
@@ -133,7 +134,8 @@ controller:
 leaderElection:
   # -- Enable leader election (required for running multiple replicas)
   enabled: false
-  # -- Namespace for leader election lease (defaults to release namespace)
+  # -- Namespace for leader election lease (defaults to the chart namespace:
+  # `namespaceOverride`, else the release namespace)
   namespace: ""
   # -- Name of the leader election lease
   leaseName: "cloudflare-tunnel-gateway-controller-leader"
@@ -478,7 +480,7 @@ proxy:
   configAPITLS:
     # -- Serve the config API over TLS with certificates the controller issues
     # from its own CA, generated at runtime into "<fullname>-config-ca" in the
-    # release namespace, and push only to planes presenting one. The config
+    # chart namespace (`namespaceOverride`, else the release namespace), and push only to planes presenting one. The config
     # API port also serves the probes and /metrics, which move to HTTPS with
     # it. Set false to keep the plaintext config API.
     enabled: true
