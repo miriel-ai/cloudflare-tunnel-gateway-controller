@@ -1,6 +1,7 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
+  namespace: {{ include "cf-tunnel-gw-ctrl.namespace" . | quote }}
   name: {{ include "cf-tunnel-gw-ctrl.proxyFullname" . }}
   labels:
     {{- include "cf-tunnel-gw-ctrl.proxyLabels" . | nindent 4 }}

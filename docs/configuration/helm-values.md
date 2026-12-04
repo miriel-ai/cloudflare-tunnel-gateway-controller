@@ -62,6 +62,16 @@ These values shape the controller pod's own policy. The proxy's policy has its o
 
 See [Egress Requirements](../reference/security.md#egress-requirements) for what a CIDR peer does and does not match.
 
+### Installing into a Different Namespace
+
+By default every namespaced object lands in the release namespace. Set `namespaceOverride` to place them (and have the namespace-valued controller flags, the Secret-read Roles and the proxy NetworkPolicy name that namespace) elsewhere. This is mainly for installing the chart as a sub-chart of a parent chart that deploys into its own namespace:
+
+```yaml
+namespaceOverride: cloudflare-tunnel
+```
+
+Cluster-scoped objects are unaffected. `leaderElection.namespace` and `perGatewayDataPlanes.extraSecretNamespaces` stay independent of it, and the namespace itself must already exist.
+
 ### High Availability
 
 ```yaml

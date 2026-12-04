@@ -11,7 +11,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ include "cf-tunnel-gw-ctrl.fullname" . }}-leases
-  namespace: {{ .Values.leaderElection.namespace | default .Release.Namespace }}
+  namespace: {{ .Values.leaderElection.namespace | default (include "cf-tunnel-gw-ctrl.namespace" .) | quote }}
   labels:
     {{- include "cf-tunnel-gw-ctrl.labels" . | nindent 4 }}
 rules:
@@ -23,7 +23,7 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ include "cf-tunnel-gw-ctrl.fullname" . }}-leases
-  namespace: {{ .Values.leaderElection.namespace | default .Release.Namespace }}
+  namespace: {{ .Values.leaderElection.namespace | default (include "cf-tunnel-gw-ctrl.namespace" .) | quote }}
   labels:
     {{- include "cf-tunnel-gw-ctrl.labels" . | nindent 4 }}
 roleRef:
@@ -33,5 +33,5 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: {{ include "cf-tunnel-gw-ctrl.serviceAccountName" . }}
-    namespace: {{ .Release.Namespace }}
+    namespace: {{ include "cf-tunnel-gw-ctrl.namespace" . | quote }}
 {{- end }}

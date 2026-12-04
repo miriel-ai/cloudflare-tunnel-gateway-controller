@@ -8,6 +8,7 @@
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
+  namespace: {{ include "cf-tunnel-gw-ctrl.namespace" . | quote }}
   name: {{ include "cf-tunnel-gw-ctrl.proxyFullname" . }}
   labels:
     {{- include "cf-tunnel-gw-ctrl.proxyLabels" . | nindent 4 }}
