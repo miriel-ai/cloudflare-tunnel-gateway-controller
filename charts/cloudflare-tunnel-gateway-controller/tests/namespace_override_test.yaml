@@ -499,3 +499,81 @@ tests:
           path: subjects[0].namespace
           value: "123"
         documentIndex: 1
+
+  # A bare collector hostname resolves through the controller pod's own search
+  # domain, which is the namespace the pod runs in: the override, not the
+  # release namespace. Selecting the release namespace would block tracing.
+  - it: OTLP egress for a bare collector host selects namespaceOverride
+    template: networkpolicy.yaml
+    set:
+      namespaceOverride: cloudflare-tunnel
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      networkPolicy:
+        enabled: true
+      controller:
+        tracing:
+          enabled: true
+          endpoint: otel-collector:4317
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: cloudflare-tunnel
+            ports:
+              - protocol: TCP
+                port: 4317
+
+  - it: OTLP egress for a bare collector host selects the release namespace without namespaceOverride
+    template: networkpolicy.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      networkPolicy:
+        enabled: true
+      controller:
+        tracing:
+          enabled: true
+          endpoint: otel-collector:4317
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: ilm-system
+            ports:
+              - protocol: TCP
+                port: 4317
+
+  # A qualified collector name names its own namespace; the override is not applied.
+  - it: OTLP egress for a namespace-qualified collector keeps that namespace
+    template: networkpolicy.yaml
+    set:
+      namespaceOverride: cloudflare-tunnel
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      networkPolicy:
+        enabled: true
+      controller:
+        tracing:
+          enabled: true
+          endpoint: otel-collector.observability:4317
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: observability
+            ports:
+              - protocol: TCP
+                port: 4317

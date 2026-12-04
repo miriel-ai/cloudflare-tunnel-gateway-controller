@@ -24,7 +24,7 @@ App Version: {{ .Chart.AppVersion }}
    kind: Gateway
    metadata:
      name: cloudflare-gateway
-     namespace: {{ (include "cf-tunnel-gw-ctrl.namespace" .) }}
+     namespace: {{ include "cf-tunnel-gw-ctrl.namespace" . | quote }}
    spec:
      gatewayClassName: {{ .Values.controller.gatewayClassName }}
      listeners:
@@ -39,7 +39,7 @@ App Version: {{ .Chart.AppVersion }}
    kind: HTTPRoute
    metadata:
      name: my-app
-     namespace: {{ (include "cf-tunnel-gw-ctrl.namespace" .) }}
+     namespace: {{ include "cf-tunnel-gw-ctrl.namespace" . | quote }}
    spec:
      parentRefs:
        - name: cloudflare-gateway
