@@ -207,6 +207,9 @@
         }
       }
     },
+    "namespaceOverride": {
+      "type": "string"
+    },
     "nameOverride": {
       "type": "string"
     },

@@ -155,6 +155,13 @@ imagePullSecrets: []
 # -- Override the chart name
 nameOverride: ""
 
+# -- Namespace every namespaced object is created in (and that namespace-valued
+# controller flags name); defaults to the release namespace. Set it when this
+# chart is a sub-chart whose parent installs into a different namespace.
+# `leaderElection.namespace` and `perGatewayDataPlanes.extraSecretNamespaces`
+# are independent of it.
+namespaceOverride: ""
+
 # -- Override the full release name
 fullnameOverride: ""
 

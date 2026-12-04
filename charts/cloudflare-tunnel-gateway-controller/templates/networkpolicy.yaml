@@ -2,6 +2,7 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  namespace: {{ include "cf-tunnel-gw-ctrl.namespace" . }}
   name: {{ include "cf-tunnel-gw-ctrl.fullname" . }}
   labels:
     {{- include "cf-tunnel-gw-ctrl.labels" . | nindent 4 }}

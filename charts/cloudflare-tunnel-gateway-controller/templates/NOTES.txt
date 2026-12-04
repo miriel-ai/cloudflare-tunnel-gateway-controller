@@ -1,7 +1,7 @@
 ✅ Cloudflare Tunnel Gateway Controller installed successfully!
 
 Release: {{ .Release.Name }}
-Namespace: {{ .Release.Namespace }}
+Namespace: {{ (include "cf-tunnel-gw-ctrl.namespace" .) }}
 Chart Version: {{ .Chart.Version }}
 App Version: {{ .Chart.AppVersion }}
 
@@ -10,10 +10,10 @@ App Version: {{ .Chart.AppVersion }}
 📋 Next Steps:
 
 1. Verify deployment status:
-   kubectl get pods -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }}
+   kubectl get pods -n {{ (include "cf-tunnel-gw-ctrl.namespace" .) }} -l app.kubernetes.io/instance={{ .Release.Name }}
 
 2. Check controller logs:
-   kubectl logs -n {{ .Release.Namespace }} -l app.kubernetes.io/name={{ include "cf-tunnel-gw-ctrl.name" . }} --follow
+   kubectl logs -n {{ (include "cf-tunnel-gw-ctrl.namespace" .) }} -l app.kubernetes.io/name={{ include "cf-tunnel-gw-ctrl.name" . }} --follow
 
 3. Verify GatewayClass is created:
    kubectl get gatewayclass {{ .Values.controller.gatewayClassName }}
@@ -24,7 +24,7 @@ App Version: {{ .Chart.AppVersion }}
    kind: Gateway
    metadata:
      name: cloudflare-gateway
-     namespace: {{ .Release.Namespace }}
+     namespace: {{ (include "cf-tunnel-gw-ctrl.namespace" .) }}
    spec:
      gatewayClassName: {{ .Values.controller.gatewayClassName }}
      listeners:
@@ -39,7 +39,7 @@ App Version: {{ .Chart.AppVersion }}
    kind: HTTPRoute
    metadata:
      name: my-app
-     namespace: {{ .Release.Namespace }}
+     namespace: {{ (include "cf-tunnel-gw-ctrl.namespace" .) }}
    spec:
      parentRefs:
        - name: cloudflare-gateway
@@ -60,7 +60,7 @@ App Version: {{ .Chart.AppVersion }}
   📋 GatewayClassConfig: Configuration is managed via GatewayClassConfig CRD.
 {{- if .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.name }}
      Ensure your Cloudflare credentials Secret exists:
-       kubectl get secret {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.name }} -n {{ .Release.Namespace }}
+       kubectl get secret {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.name }} -n {{ (include "cf-tunnel-gw-ctrl.namespace" .) }}
 {{- else }}
      No Cloudflare credentials Secret is referenced (no-API mode): the
      shared data plane makes no Cloudflare API calls and its tunnel's
