@@ -26,6 +26,7 @@ templates:
   - role-config-tls.yaml
   - role-leases.yaml
   - clusterrolebinding.yaml
+  - gatewayclassconfig.yaml
 release:
   name: cf
   namespace: ilm-system
@@ -577,3 +578,62 @@ tests:
             ports:
               - protocol: TCP
                 port: 4317
+
+  # extraSecretNamespaces entries and the credentials Secret's namespace come
+  # straight from values: all-digit names are valid DNS labels, and must render
+  # as YAML strings or Kubernetes rejects the Role (the release namespace here
+  # is numeric too, and differs from the override).
+  - it: numeric extraSecretNamespaces render as strings in the extra Role pair
+    template: role-secrets.yaml
+    release:
+      namespace: "123"
+    set:
+      namespaceOverride: cloudflare-tunnel
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      perGatewayDataPlanes:
+        enabled: false
+        extraSecretNamespaces:
+          - "123"
+          - "456"
+    asserts:
+      - hasDocuments:
+          count: 6
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: "123"
+        documentIndex: 2
+      - equal:
+          path: metadata.namespace
+          value: "123"
+        documentIndex: 3
+      - equal:
+          path: metadata.namespace
+          value: "456"
+        documentIndex: 4
+      - equal:
+          path: metadata.namespace
+          value: "456"
+        documentIndex: 5
+
+  - it: a numeric credentials Secret namespace renders as a string in the GatewayClassConfig
+    template: gatewayclassconfig.yaml
+    set:
+      gatewayClassConfig:
+        create: true
+        tunnelID: 550e8400-e29b-41d4-a716-446655440000
+        cloudflareCredentialsSecretRef:
+          name: cf-creds
+          namespace: "789"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - equal:
+          path: spec.cloudflareCredentialsSecretRef.namespace
+          value: "789"
