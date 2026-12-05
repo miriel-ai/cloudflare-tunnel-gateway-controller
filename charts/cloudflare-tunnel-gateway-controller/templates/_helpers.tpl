@@ -172,7 +172,7 @@ and the per-namespace Roles, so the cache scope and the RBAC can never
 disagree.
 */}}
 {{- define "cf-tunnel-gw-ctrl.secretNamespaces" -}}
-{{- $namespaces := list .Release.Namespace -}}
+{{- $namespaces := list (include "cf-tunnel-gw-ctrl.namespace" .) -}}
 {{- with ((.Values.gatewayClassConfig | default dict).cloudflareCredentialsSecretRef | default dict).namespace -}}
 {{- $namespaces = append $namespaces . -}}
 {{- end -}}
@@ -265,7 +265,7 @@ operator's own.
 {{- $namespace := "" -}}
 {{- if eq (len $labels) 1 -}}
 {{- if ne $host "localhost" -}}
-{{- $namespace = $.Release.Namespace -}}
+{{- $namespace = (include "cf-tunnel-gw-ctrl.namespace" $) -}}
 {{- end -}}
 {{- else if or (eq (len $labels) 2) (eq (index $labels 2) "svc") -}}
 {{- $namespace = index $labels 1 -}}
@@ -282,3 +282,13 @@ operator's own.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+The namespace the namespaced objects land in: namespaceOverride, else the
+release namespace. A parent chart (miriel-k8s-core) installs this chart as a
+dependency in ITS release namespace, so without the override every namespaced
+object, and the namespaced Secret Roles in particular, would land there.
+*/}}
+{{- define "cf-tunnel-gw-ctrl.namespace" -}}
+{{- default .Release.Namespace .Values.namespaceOverride -}}
+{{- end }}

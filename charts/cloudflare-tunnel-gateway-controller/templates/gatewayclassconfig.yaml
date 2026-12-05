@@ -10,7 +10,7 @@ spec:
   cloudflareCredentialsSecretRef:
     name: {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.name }}
     {{- if .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.namespace }}
-    namespace: {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.namespace }}
+    namespace: {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.namespace | quote }}
     {{- end }}
     {{- if .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.key }}
     key: {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.key }}

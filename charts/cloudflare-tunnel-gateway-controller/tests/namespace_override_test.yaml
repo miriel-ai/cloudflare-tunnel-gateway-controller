@@ -1,0 +1,639 @@
+suite: test namespaceOverride
+# namespaceOverride (the common-chart convention) moves every NAMESPACED object
+# the chart renders out of the release namespace. A parent chart installs this
+# chart as a dependency in ITS release namespace, so without the override the
+# namespaced Secret-read Roles would cover whatever else lives there.
+# Cluster-scoped objects (ClusterRole, GatewayClass, GatewayClassConfig,
+# ValidatingAdmissionPolicy[Binding]) carry no namespace and are not listed;
+# the ClusterRoleBinding's subject is checked instead. Every namespaced
+# template in the chart must be listed here: a new one that skips the helper
+# is exactly the leak this suite exists to catch.
+templates:
+  - deployment.yaml
+  - deployment-proxy.yaml
+  - service.yaml
+  - service-proxy.yaml
+  - service-proxy-headless.yaml
+  - serviceaccount.yaml
+  - serviceaccount-proxy.yaml
+  - poddisruptionbudget.yaml
+  - poddisruptionbudget-proxy.yaml
+  - networkpolicy.yaml
+  - networkpolicy-proxy.yaml
+  - servicemonitor.yaml
+  - servicemonitor-proxy.yaml
+  - role-secrets.yaml
+  - role-config-tls.yaml
+  - role-leases.yaml
+  - clusterrolebinding.yaml
+  - gatewayclassconfig.yaml
+release:
+  name: cf
+  namespace: ilm-system
+tests:
+  # ---- override set: every namespaced object lands in it ----
+  - it: deployment lands in namespaceOverride
+    template: deployment.yaml
+    set: &overridden
+      namespaceOverride: cloudflare-tunnel
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        serviceAccount:
+          create: true
+        podDisruptionBudget:
+          enabled: true
+          minAvailable: 1
+      podDisruptionBudget:
+        enabled: true
+        minAvailable: 1
+      serviceMonitor:
+        enabled: true
+      networkPolicy:
+        enabled: true
+      leaderElection:
+        enabled: true
+      perGatewayDataPlanes:
+        enabled: false
+        extraSecretNamespaces:
+          - extra-ns
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: deployment-proxy lands in namespaceOverride
+    template: deployment-proxy.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: service lands in namespaceOverride
+    template: service.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: service-proxy lands in namespaceOverride
+    template: service-proxy.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: service-proxy-headless lands in namespaceOverride
+    template: service-proxy-headless.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: serviceaccount lands in namespaceOverride
+    template: serviceaccount.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: serviceaccount-proxy lands in namespaceOverride
+    template: serviceaccount-proxy.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: poddisruptionbudget lands in namespaceOverride
+    template: poddisruptionbudget.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: poddisruptionbudget-proxy lands in namespaceOverride
+    template: poddisruptionbudget-proxy.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: networkpolicy lands in namespaceOverride
+    template: networkpolicy.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: networkpolicy-proxy lands in namespaceOverride
+    template: networkpolicy-proxy.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: servicemonitor lands in namespaceOverride
+    template: servicemonitor.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  - it: servicemonitor-proxy lands in namespaceOverride
+    template: servicemonitor-proxy.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+
+  # The Secret-read Roles are the reason this value exists: the release-namespace
+  # pair follows the override, the extraSecretNamespaces pair stays where asked.
+  - it: role-secrets follows the override, extraSecretNamespaces stay put
+    template: role-secrets.yaml
+    set:
+      <<: *overridden
+      perGatewayDataPlanes:
+        enabled: false
+        extraSecretNamespaces:
+          - extra-ns
+    asserts:
+      - hasDocuments:
+          count: 4
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+        documentIndex: 1
+      - equal:
+          path: "subjects[0].namespace"
+          value: cloudflare-tunnel
+        documentIndex: 1
+      - equal:
+          path: metadata.namespace
+          value: extra-ns
+        documentIndex: 2
+      - equal:
+          path: metadata.namespace
+          value: extra-ns
+        documentIndex: 3
+      - equal:
+          path: "subjects[0].namespace"
+          value: cloudflare-tunnel
+        documentIndex: 3
+
+  - it: role-config-tls lands in namespaceOverride, Role and RoleBinding
+    template: role-config-tls.yaml
+    set: *overridden
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+        documentIndex: 1
+      - equal:
+          path: "subjects[0].namespace"
+          value: cloudflare-tunnel
+        documentIndex: 1
+
+  - it: role-leases lands in namespaceOverride, Role and RoleBinding
+    template: role-leases.yaml
+    set: *overridden
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+        documentIndex: 1
+      - equal:
+          path: "subjects[0].namespace"
+          value: cloudflare-tunnel
+        documentIndex: 1
+
+  # An explicit leaderElection.namespace still wins over the override.
+  - it: leaderElection.namespace still wins over namespaceOverride
+    template: role-leases.yaml
+    set:
+      <<: *overridden
+      leaderElection:
+        enabled: true
+        namespace: lease-ns
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: lease-ns
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: lease-ns
+        documentIndex: 1
+      - equal:
+          path: "subjects[0].namespace"
+          value: cloudflare-tunnel
+        documentIndex: 1
+
+  - it: clusterrolebinding subject points at namespaceOverride
+    template: clusterrolebinding.yaml
+    set: *overridden
+    asserts:
+      - notExists:
+          path: metadata.namespace
+      - equal:
+          path: subjects[0].namespace
+          value: cloudflare-tunnel
+
+  # Namespace-valued controller flags must agree with where the objects went.
+  - it: controller flags name namespaceOverride, not the release namespace
+    template: deployment.yaml
+    set: *overridden
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-endpoints=https://cf-cloudflare-tunnel-gateway-controller-proxy-headless.cloudflare-tunnel.svc:8081/config"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-config-ca-secret=cloudflare-tunnel/cf-cloudflare-tunnel-gateway-controller-config-ca"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-config-tls-secret=cloudflare-tunnel/cf-cloudflare-tunnel-gateway-controller-proxy-config-tls"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-auth-secret-ref=cloudflare-tunnel/cf-cloudflare-tunnel-gateway-controller-proxy-auth-token"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-token-secret=cloudflare-tunnel/tunnel-token"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--leader-election-namespace=cloudflare-tunnel"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--secret-namespaces=cloudflare-tunnel,extra-ns"
+
+  - it: proxy NetworkPolicy admits the controller in namespaceOverride
+    template: networkpolicy-proxy.yaml
+    set: *overridden
+    asserts:
+      - equal:
+          path: 'spec.ingress[0].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]'
+          value: cloudflare-tunnel
+
+  # ---- override unset: the release namespace, exactly as before ----
+  - it: deployment stays in the release namespace without namespaceOverride
+    template: deployment.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+
+  - it: deployment-proxy stays in the release namespace without namespaceOverride
+    template: deployment-proxy.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+
+  - it: service stays in the release namespace without namespaceOverride
+    template: service.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+
+  - it: service-proxy stays in the release namespace without namespaceOverride
+    template: service-proxy.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+
+  - it: service-proxy-headless stays in the release namespace without namespaceOverride
+    template: service-proxy-headless.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+
+  - it: serviceaccount stays in the release namespace without namespaceOverride
+    template: serviceaccount.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+
+  - it: networkpolicy stays in the release namespace without namespaceOverride
+    template: networkpolicy.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      networkPolicy:
+        enabled: true
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+
+  - it: networkpolicy-proxy stays in the release namespace without namespaceOverride
+    template: networkpolicy-proxy.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+
+  - it: default flags and Roles use the release namespace without namespaceOverride
+    template: deployment.yaml
+    set: &defaults
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      leaderElection:
+        enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-token-secret=ilm-system/tunnel-token"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--leader-election-namespace=ilm-system"
+
+  - it: role-leases stays in the release namespace without namespaceOverride
+    template: role-leases.yaml
+    set: *defaults
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+        documentIndex: 1
+      - equal:
+          path: "subjects[0].namespace"
+          value: ilm-system
+        documentIndex: 1
+
+  - it: role-config-tls stays in the release namespace without namespaceOverride
+    template: role-config-tls.yaml
+    set: *defaults
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+        documentIndex: 1
+      - equal:
+          path: "subjects[0].namespace"
+          value: ilm-system
+        documentIndex: 1
+
+  - it: role-secrets stays in the release namespace without namespaceOverride
+    template: role-secrets.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      perGatewayDataPlanes:
+        enabled: false
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: ilm-system
+        documentIndex: 1
+      - equal:
+          path: "subjects[0].namespace"
+          value: ilm-system
+        documentIndex: 1
+
+  - it: clusterrolebinding subject stays in the release namespace without namespaceOverride
+    template: clusterrolebinding.yaml
+    set: *defaults
+    asserts:
+      - equal:
+          path: subjects[0].namespace
+          value: ilm-system
+
+  - it: proxy NetworkPolicy admits the controller in the release namespace without namespaceOverride
+    template: networkpolicy-proxy.yaml
+    set: *defaults
+    asserts:
+      - equal:
+          path: 'spec.ingress[0].from[0].namespaceSelector.matchLabels["kubernetes.io/metadata.name"]'
+          value: ilm-system
+
+  # A numeric- or boolean-looking namespace is a valid DNS label; it must render
+  # as a YAML string or Kubernetes rejects the object.
+  - it: a numeric-looking namespaceOverride renders as a string
+    template: role-secrets.yaml
+    set:
+      namespaceOverride: "123"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      perGatewayDataPlanes:
+        enabled: false
+    asserts:
+      - equal:
+          path: metadata.namespace
+          value: "123"
+        documentIndex: 0
+      - equal:
+          path: subjects[0].namespace
+          value: "123"
+        documentIndex: 1
+
+  # A bare collector hostname resolves through the controller pod's own search
+  # domain, which is the namespace the pod runs in: the override, not the
+  # release namespace. Selecting the release namespace would block tracing.
+  - it: OTLP egress for a bare collector host selects namespaceOverride
+    template: networkpolicy.yaml
+    set:
+      namespaceOverride: cloudflare-tunnel
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      networkPolicy:
+        enabled: true
+      controller:
+        tracing:
+          enabled: true
+          endpoint: otel-collector:4317
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: cloudflare-tunnel
+            ports:
+              - protocol: TCP
+                port: 4317
+
+  - it: OTLP egress for a bare collector host selects the release namespace without namespaceOverride
+    template: networkpolicy.yaml
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      networkPolicy:
+        enabled: true
+      controller:
+        tracing:
+          enabled: true
+          endpoint: otel-collector:4317
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: ilm-system
+            ports:
+              - protocol: TCP
+                port: 4317
+
+  # A qualified collector name names its own namespace; the override is not applied.
+  - it: OTLP egress for a namespace-qualified collector keeps that namespace
+    template: networkpolicy.yaml
+    set:
+      namespaceOverride: cloudflare-tunnel
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      networkPolicy:
+        enabled: true
+      controller:
+        tracing:
+          enabled: true
+          endpoint: otel-collector.observability:4317
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            to:
+              - namespaceSelector:
+                  matchLabels:
+                    kubernetes.io/metadata.name: observability
+            ports:
+              - protocol: TCP
+                port: 4317
+
+  # extraSecretNamespaces entries and the credentials Secret's namespace come
+  # straight from values: all-digit names are valid DNS labels, and must render
+  # as YAML strings or Kubernetes rejects the Role (the release namespace here
+  # is numeric too, and differs from the override).
+  - it: numeric extraSecretNamespaces render as strings in the extra Role pair
+    template: role-secrets.yaml
+    release:
+      namespace: "123"
+    set:
+      namespaceOverride: cloudflare-tunnel
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      perGatewayDataPlanes:
+        enabled: false
+        extraSecretNamespaces:
+          - "123"
+          - "456"
+    asserts:
+      - hasDocuments:
+          count: 6
+      - equal:
+          path: metadata.namespace
+          value: cloudflare-tunnel
+        documentIndex: 0
+      - equal:
+          path: metadata.namespace
+          value: "123"
+        documentIndex: 2
+      - equal:
+          path: metadata.namespace
+          value: "123"
+        documentIndex: 3
+      - equal:
+          path: metadata.namespace
+          value: "456"
+        documentIndex: 4
+      - equal:
+          path: metadata.namespace
+          value: "456"
+        documentIndex: 5
+
+  - it: a numeric credentials Secret namespace renders as a string in the GatewayClassConfig
+    template: gatewayclassconfig.yaml
+    set:
+      gatewayClassConfig:
+        create: true
+        tunnelID: 550e8400-e29b-41d4-a716-446655440000
+        cloudflareCredentialsSecretRef:
+          name: cf-creds
+          namespace: "789"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - equal:
+          path: spec.cloudflareCredentialsSecretRef.namespace
+          value: "789"

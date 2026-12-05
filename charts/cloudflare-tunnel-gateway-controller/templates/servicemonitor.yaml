@@ -2,6 +2,7 @@
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
+  namespace: {{ include "cf-tunnel-gw-ctrl.namespace" . | quote }}
   name: {{ include "cf-tunnel-gw-ctrl.fullname" . }}
   labels:
     {{- include "cf-tunnel-gw-ctrl.labels" . | nindent 4 }}
