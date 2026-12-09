@@ -73,9 +73,61 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
           echo "tag=${tag} sha=${sha} publish=${publish}"
 
+  # Unit tests and lint, replicated from upstream's pr.yaml (same action pins,
+  # Go, golangci-lint and envtest versions, same flags) rather than called: that
+  # workflow is PR-only and feeds the privileged-metadata flow. Keep the
+  # versions below in step with pr.yaml when syncing upstream. `build` needs
+  # this job, so a red test or lint blocks the image publish.
+  test:
+    name: Test and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ENVTEST_K8S_VERSION: '1.37.0'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.27.5'
+          cache: true
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        env:
+          GOMEMLIMIT: 8GiB
+        with:
+          version: v2.15.0
+          args: --timeout=15m --build-tags e2e,conformance,envtest
+
+      - name: Cache envtest binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.local/share/kubebuilder-envtest
+          key: envtest-${{ runner.os }}-${{ env.ENVTEST_K8S_VERSION }}
+
+      - name: Setup envtest
+        run: |
+          SETUP_ENVTEST_VERSION="v0.25.3"
+          go install "sigs.k8s.io/controller-runtime/tools/setup-envtest@${SETUP_ENVTEST_VERSION}"
+          setup-envtest use "${ENVTEST_K8S_VERSION}"
+
+      - name: go test
+        run: |
+          KUBEBUILDER_ASSETS="$(setup-envtest use -p path "${ENVTEST_K8S_VERSION}")"
+          export KUBEBUILDER_ASSETS
+          go test -race -tags=envtest ./...
+
+      - name: Cluster-free conformance-package tests
+        run: go test -race -tags conformance -skip '^TestGatewayAPIConformance$' ./test/conformance/
+
   build:
     name: Build (${{ matrix.component }}/${{ matrix.arch }})
-    needs: prepare
+    needs: [prepare, test]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     # packages: write is only exercised when `publish` is true; PR runs build
