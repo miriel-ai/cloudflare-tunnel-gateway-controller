@@ -120,7 +120,7 @@ jobs:
         env:
           GOMEMLIMIT: 8GiB
         with:
-          version: v2.15.0
+          version: v2.16.0
           # --build-tags makes the linter compile the tag-gated test packages
           # (test/e2e, test/conformance, envtest suites) that a plain run
           # silently skips. Issue #402.
@@ -630,7 +630,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: '3.15.2'
+          python-version: '3.15.3'
 
       - name: Set up chart-testing
         uses: ./.github/actions/setup-chart-testing
