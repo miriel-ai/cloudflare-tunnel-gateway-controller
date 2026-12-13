@@ -90,7 +90,7 @@ helm template test charts/cloudflare-tunnel-gateway-controller --values charts/c
 
 - **Route partitioning** (`internal/controller/route_partition.go`): Accepted routes are split per data plane (shared + one partition per opted-in Gateway). The Cloudflare sync writes one ingress document per TUNNEL (same-tunnel partitions merge); the proxy push delivers each partition's config to its own endpoints, with same-tunnel partitions receiving the union (the edge load-balances a tunnel's requests across all its connectors). Partition membership is the isolation guarantee.
 
-- **Hostname ownership** (`internal/hostnameownership/`): Controller-side layer of the per-namespace hostname-ownership policy (#475). A namespace label binds it to one allowed hostname suffix; violating routes are rejected at binding (`HostnameNotPermitted`) and never programmed. The CEL ValidatingAdmissionPolicy in the chart is the fail-fast twin; both implement ONE semantic contract defined by the shared vector table in `vectors.go` — extend the vectors first when changing semantics.
+- **Hostname ownership** (`internal/hostnameownership/`): Controller-side layer of the per-namespace hostname-ownership policy (#475). A namespace label binds it to one allowed hostname suffix; violating routes are rejected at binding (`HostnameNotPermitted`) and never programmed, and a Gateway listener or ListenerSet entry whose hostname violates the suffix of the namespace that declares it is refused, admits no route and owns no host. The CEL ValidatingAdmissionPolicy in the chart is the fail-fast twin; both implement ONE semantic contract defined by the shared vector table in `vectors.go` — extend the vectors first when changing semantics.
 
 ### Custom Resource Definitions
 
@@ -611,6 +611,10 @@ Official Gateway API conformance suite (`sigs.k8s.io/gateway-api/conformance` v1
 # PR #N's CI run published, resolved by digest from that run (needs gh + jq).
 # Add --test to also run the suite. The run's artifacts are kept for one day.
 ./hack/conformance-setup.sh --use-ci-images <PR-number>
+
+# Run the suite on a GitHub runner against the test tunnel (needs write access).
+# Shares a concurrency group with the scheduled e2e; summary + log artifact on the run page.
+gh workflow run conformance.yaml --field branch=<branch> --field mode=shared  # or mode=per-gateway-planes
 
 # Run all conformance tests on existing cluster (CONFORMANCE_TUNNEL_HOSTNAME is required)
 CONFORMANCE_TUNNEL_HOSTNAME=<your-tunnel-hostname> go test -v -tags conformance -count=1 -timeout=60m -parallel 10 ./test/conformance/...

@@ -55,6 +55,11 @@ type Config struct {
 	// routes can attach to. Together with RouteRule.Listeners it implements
 	// Gateway API listener isolation.
 	GatewayListeners map[string][]Listener `json:"gatewayListeners,omitempty"`
+	// ListenerChains maps a Gateway to the pre-routing filter chains of its
+	// listeners. The controller sends chains only for a Gateway alone on its
+	// tunnel; the proxy runs none unless this config carries exactly that
+	// one Gateway's listeners and every rule carries listener data.
+	ListenerChains map[string][]ListenerChain `json:"listenerChains,omitempty"`
 	// HasGRPCRoute is true when at least one GRPCRoute contributed to this
 	// config. The proxy reads it at startup to upgrade an "auto"/unset edge
 	// transport to http2: gRPC requires http2 because cloudflared drops HTTP
@@ -87,6 +92,26 @@ type Listener struct {
 	Scheme   string `json:"scheme,omitempty"`
 }
 
+// ListenerChain is the pre-routing filter chain of one listener. It runs, in
+// order, for every request its listener owns, before routing.
+// UnavailableStatus, when non-zero, answers every such request with that
+// status instead, as does a chain this proxy cannot compile.
+type ListenerChain struct {
+	Listener          Listener      `json:"listener"`
+	Requests          []RouteFilter `json:"requests,omitempty"`
+	UnavailableStatus int           `json:"unavailableStatus,omitempty"`
+}
+
+// RuleGuard ties a rule to the listener chain it must pass. A guarded rule
+// carries UnavailableStatus 500, which a proxy that does not know guards
+// serves; this proxy answers Status instead only for a request whose owning
+// listener on Gateway is Listener and whose chain allowed it.
+type RuleGuard struct {
+	Gateway  string   `json:"gateway"`
+	Listener Listener `json:"listener"`
+	Status   int      `json:"status,omitempty"`
+}
+
 // RouteRule represents a single routing rule derived from a Gateway API HTTPRoute.
 // Each rule maps a set of hostnames + match conditions to a set of backends.
 type RouteRule struct {
@@ -111,6 +136,14 @@ type RouteRule struct {
 	// to compile. A gRPC request gets gRPC status UNAVAILABLE instead of the
 	// HTTP status. This is the rule-level analogue of BackendRef.UnavailableStatus.
 	UnavailableStatus int `json:"unavailableStatus,omitempty"`
+	// DeclaredHostnames maps a served hostname to the route hostname it was
+	// narrowed from ("" when the route declares none), where the two differ.
+	// Rules sharing a served hostname rank by it before their matches; a
+	// missing entry ranks by the served hostname.
+	DeclaredHostnames map[string]string `json:"declaredHostnames,omitempty"`
+	// Guard, when set, makes the rule answer only after a listener chain
+	// allowed the request; see RuleGuard.
+	Guard *RuleGuard `json:"guard,omitempty"`
 }
 
 // RouteMatch defines conditions that must all be true for a request to match.
@@ -188,17 +221,35 @@ const (
 	FilterURLRewrite             RouteFilterType = "URLRewrite"
 	FilterRequestMirror          RouteFilterType = "RequestMirror"
 	FilterCORS                   RouteFilterType = "CORS"
+	FilterExternalAuth           RouteFilterType = "ExternalAuth"
 )
 
 // RouteFilter defines a transformation to apply to matching requests.
 type RouteFilter struct {
-	Type                   RouteFilterType   `json:"type"`
-	RequestHeaderModifier  *HeaderModifier   `json:"requestHeaderModifier,omitempty"`
-	ResponseHeaderModifier *HeaderModifier   `json:"responseHeaderModifier,omitempty"`
-	RequestRedirect        *RedirectConfig   `json:"requestRedirect,omitempty"`
-	URLRewrite             *URLRewriteConfig `json:"urlRewrite,omitempty"`
-	RequestMirror          *MirrorConfig     `json:"requestMirror,omitempty"`
-	CORS                   *CORSConfig       `json:"cors,omitempty"`
+	Type                   RouteFilterType     `json:"type"`
+	RequestHeaderModifier  *HeaderModifier     `json:"requestHeaderModifier,omitempty"`
+	ResponseHeaderModifier *HeaderModifier     `json:"responseHeaderModifier,omitempty"`
+	RequestRedirect        *RedirectConfig     `json:"requestRedirect,omitempty"`
+	URLRewrite             *URLRewriteConfig   `json:"urlRewrite,omitempty"`
+	RequestMirror          *MirrorConfig       `json:"requestMirror,omitempty"`
+	CORS                   *CORSConfig         `json:"cors,omitempty"`
+	ExternalAuth           *ExternalAuthConfig `json:"externalAuth,omitempty"`
+}
+
+// ExternalAuthConfig is an ExternalAuth filter with the HTTP protocol: every
+// request is sent to an authorization service first, and only a 200 answer
+// lets it continue.
+type ExternalAuthConfig struct {
+	// URL is the authorization service as scheme://host:port.
+	URL string `json:"url"`
+	// Path is prefixed to the request path on the authorization request.
+	Path string `json:"path,omitempty"`
+	// AllowedRequestHeaders are sent to the service besides Authorization.
+	AllowedRequestHeaders []string `json:"allowedRequestHeaders,omitempty"`
+	// AllowedResponseHeaders are copied from an allowing answer onto the
+	// request; empty copies every header the proxy does not own.
+	AllowedResponseHeaders []string          `json:"allowedResponseHeaders,omitempty"`
+	TLS                    *BackendTLSConfig `json:"tls,omitempty"`
 }
 
 // HeaderModifier describes modifications to HTTP headers.
@@ -689,6 +740,12 @@ func (f *RouteFilter) validate() error {
 		return validateMirrorFilter(f.RequestMirror)
 	case FilterCORS:
 		return validateCORSFilter(f.CORS)
+	case FilterExternalAuth:
+		// Checked when the filter is built instead, like an unknown type:
+		// the values are tenant-authored, and refusing the document over one
+		// of them would hold every rule on this data plane at the previous
+		// config. A filter that does not build fails its own rule closed.
+		return nil
 	default:
 		// Not refused here: an unknown type means a controller newer than
 		// this proxy, and refusing the document would hold every rule at the

@@ -20,6 +20,7 @@ All matching and filter behavior is performed by the in-process L7 proxy that th
 | URLRewrite filter | ✅ | Replaces the matched prefix and leaves the remaining segments unchanged |
 | Filters on a `backendRef` | ✅ | Applied only to requests sent to that backend, after the rule's filters; a URLRewrite on one weighted backend leaves the others unchanged |
 | RequestMirror filter | ✅ | |
+| ExternalAuth filter | ✅ | Rule filters only, `HTTP` protocol; Experimental channel. See [External Authorization](../guides/external-auth.md) |
 | Per-route timeouts | ✅ | |
 | Retries | ✅ | Needs Gateway API CRDs v1.7.0 or newer, or the Experimental channel; see [Retries](limitations.md#retries) |
 | Cross-namespace routing | ✅ | Via ReferenceGrant |
@@ -133,6 +134,10 @@ spec:
 !!! warning "Wildcard SSL"
 
     Multi-level subdomains like `*.staging.example.com` require [Advanced Certificate Manager](https://developers.cloudflare.com/ssl/edge-certificates/advanced-certificate-manager/) for SSL certificates.
+
+### Routes Sharing a Hostname
+
+A route serves only the hostnames it shares with its listener, so routes that declare different hostnames can end up serving the same one. When they do, the route that declared the more specific hostname wins before path, method, header, query or creation time are compared: on a listener for `api.example.com`, a route declaring `api.example.com` wins over one declaring `*.example.com`, even when it is newer and its path is shorter. A route that declares no hostnames ranks below both. A request the winning route does not match goes to the next route. The full order is in [Route Conflict Resolution](limitations.md#route-conflict-resolution).
 
 ## Backend Selection with Weights
 

@@ -20,6 +20,7 @@ Expose in-cluster services through a Cloudflare Tunnel using standard Gateway AP
 - Request and response header modification, URL rewrite, request redirect, request mirror
 - Weighted traffic splitting across backends
 - HTTPRoute CORS filter
+- External authorization (`ExternalAuth`, HTTP) on HTTPRoute rules, failing closed
 - Cross-namespace backend references gated by ReferenceGrant
 - Backend TLS (`BackendTLSPolicy`) and backend WebSocket via `appProtocol`
 - Multi-tenant isolation: per-namespace hostname-ownership enforcement (admission policy + controller), route-collision detection, and optional per-Gateway data planes (a dedicated proxy and tunnel per Gateway, where Cloudflare must confirm a Gateway's connector token before its tunnel is written to, a Gateway claiming a tunnel another namespace already serves is refused, and an operator can cap how many dedicated data planes one namespace may run)
@@ -188,7 +189,7 @@ Create standard [Gateway API](https://gateway-api.sigs.k8s.io/) HTTPRoute or GRP
 | `spec.listeners[].hostname` | ✅ | Routes must have intersecting hostnames; a request is served only by routes on the most specific listener that matches its host, port and scheme ([listener isolation](https://cf.k8s.lex.la/latest/gateway-api/limitations/#listener-isolation)) |
 | `spec.listeners[].tls` | ✅ | `certificateRefs` validated, with ReferenceGrant support, but never served: clients get the Cloudflare edge certificate |
 | `spec.listeners[].allowedRoutes` | ✅ | Namespace (Same/All/Selector) and kind filtering |
-| `spec.listeners[].filters` | ❌ | Experimental channel; a listener with any filter is refused (`Accepted=False`) and serves no route ([details](https://cf.k8s.lex.la/latest/gateway-api/limitations/#pre-routing-listener-filters-are-refused)) |
+| `spec.listeners[].filters` | ✅ | Experimental channel; HTTP `ExternalAuth` on a Gateway alone on its dedicated tunnel, any other filtered listener is refused ([details](https://cf.k8s.lex.la/latest/gateway-api/limitations/#pre-routing-listener-filters)) |
 | `spec.tls.frontend` | ❌ | Refused: the Gateway is `Accepted=False` and its routes are not served; validate client certificates at the Cloudflare edge instead ([details](https://cf.k8s.lex.la/latest/gateway-api/limitations/#client-certificate-validation-spectlsfrontend-is-refused)) |
 | `spec.addresses` | ❌ | Only the tunnel CNAME is served: other hostnames and any non-default `routability` are reported by `AddressesAssigned=False`, any other address type refuses the Gateway (`Accepted=False`) ([details](https://cf.k8s.lex.la/latest/gateway-api/limitations/#specaddresses-accepts-only-the-tunnel-hostname)) |
 | `spec.infrastructure.parametersRef` | ✅ | Opts the Gateway into a dedicated data plane (`GatewayConfig`, group `cf.k8s.lex.la`) — its own proxy and tunnel. A class can make one the default for all its Gateways |
@@ -209,7 +210,7 @@ All matching and filter behavior is performed by the in-process L7 proxy that th
 | `spec.rules[].matches[].headers` | ✅ | Exact and RegularExpression |
 | `spec.rules[].matches[].queryParams` | ✅ | Exact and RegularExpression |
 | `spec.rules[].matches[].method` | ✅ | All HTTP methods |
-| `spec.rules[].filters` | ✅ | Header modifier, redirect, URL rewrite, mirror, CORS |
+| `spec.rules[].filters` | ✅ | Header modifier, redirect, URL rewrite, mirror, CORS, HTTP `ExternalAuth` |
 | `spec.rules[].backendRefs` | ✅ | Service name, namespace, port |
 | `spec.rules[].backendRefs[].namespace` | ✅ | Cross-namespace refs require ReferenceGrant |
 | `spec.rules[].backendRefs[].weight` | ✅ | True weighted traffic splitting across backends |
@@ -227,6 +228,7 @@ The L7 proxy handles routing for every tunnel request, so most Gateway API behav
 - A Gateway that sets `spec.tls.frontend` (client certificate validation) is refused, because clients complete TLS with the Cloudflare edge; require client certificates at the edge instead.
 - A route answers only requests on its listener's port and scheme, so a Gateway with only an `HTTP` listener on 80 gets a 404 for HTTPS traffic; add an `HTTPS` listener on 443 to serve it. The port is taken from `Host` as the client sent it, so it separates traffic but is not an access boundary.
 - `spec.addresses` can only name the tunnel CNAME, with the default routability: an entry it cannot serve is reported by `AddressesAssigned=False`, and also by `Programmed=False` when no entry is served. Any other address type refuses the Gateway with reason `UnsupportedAddress`. The address-routability features are not supported.
+- Gateways on one tunnel share its address, and a request carries nothing that names a Gateway, so the proxy serves them as one set of listeners: a route is reachable through every such Gateway that answers its hostname, port and path, and routes of different Gateways serving the same hostname compete by precedence. A dedicated data plane on a tunnel of its own separates a Gateway. See [Gateways share the tunnel address](https://cf.k8s.lex.la/latest/gateway-api/limitations/#gateways-share-the-tunnel-address).
 - gRPC requires Cloudflare zone gRPC proxying enabled (dashboard → Network → gRPC); otherwise the edge returns `403` zone-wide for `application/grpc`.
 - `BackendTLSPolicy` (proxy → backend TLS) is supported at minimum-viable scope: core `Service` targets only, explicit `CACertificateRefs` only (a `ConfigMap`, or a `ClusterTrustBundle` where the cluster serves `certificates.k8s.io/v1`), `Hostname` and `URI` SANs, backend mTLS via the Gateway's `clientCertificateRef`. A `ServiceImport` backend is dialed plaintext.
 - Backend WebSocket via `appProtocol: kubernetes.io/ws` (and `/wss` with a `BackendTLSPolicy`).
