@@ -34,6 +34,7 @@ import (
 
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/api/v1alpha1"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/config"
+	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/hostnameownership"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/listenermerge"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/logging"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/parentref"
@@ -159,6 +160,10 @@ type GatewayReconciler struct {
 	// silently not rendering the plane would leave a healthy-looking Gateway
 	// whose routes never work.
 	PerGatewayPlanesDisabled bool
+
+	// HostnameOwnership, when set, refuses a listener whose hostname the
+	// policy does not allow in the Gateway's namespace.
+	HostnameOwnership *hostnameownership.Policy
 }
 
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -225,9 +230,12 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return r.handleResolveError(ctx, &gateway, err, "failed to resolve gateway configuration")
 	}
 
-	if result, handled, err := r.refuseDedicatedPlane(ctx, &gateway, perGatewayMode); handled {
+	result, handled, exclusive, err := r.refuseDedicatedPlane(ctx, &gateway, perGatewayMode)
+	if handled {
 		return result, err
 	}
+
+	ctx = withExclusiveTunnel(ctx, exclusive)
 
 	// Route sync programs nothing while the managed classes disagree, for
 	// shared and dedicated planes alike, so no Gateway may report Accepted.
@@ -243,14 +251,19 @@ func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, errors.Wrap(err, "failed to update gateway status")
 	}
 
-	// A dedicated Gateway holds its tunnel on a Cloudflare confirmation that
-	// lapses with no event in the cluster, so come back to re-check it. The
-	// status this writes is what brings the infra reconciler along.
+	return recheckResult(perGatewayMode), nil
+}
+
+// recheckResult is the result of a reconcile that wrote the Gateway's status.
+// A dedicated Gateway holds its tunnel on a Cloudflare confirmation that
+// lapses with no event in the cluster, so it comes back to re-check it. The
+// status this writes is what brings the infra reconciler along.
+func recheckResult(perGatewayMode bool) ctrl.Result {
 	if perGatewayMode {
-		return ctrl.Result{RequeueAfter: tunnelproof.RecheckInterval}, nil
+		return ctrl.Result{RequeueAfter: tunnelproof.RecheckInterval}
 	}
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{}
 }
 
 // stripLegacyFinalizer removes the v2 cloudflared finalizer from a Gateway
@@ -307,12 +320,12 @@ func (r *GatewayReconciler) refuseDedicatedPlane(
 	ctx context.Context,
 	gateway *gatewayv1.Gateway,
 	perGatewayMode bool,
-) (ctrl.Result, bool, error) {
+) (ctrl.Result, bool, bool, error) {
 	// Only a dedicated plane can claim a tunnel or consume a slot; everything
 	// else serves the class tunnel from the shared plane, which neither rule
 	// says anything about.
 	if !perGatewayMode {
-		return ctrl.Result{}, false, nil
+		return ctrl.Result{}, false, false, nil
 	}
 
 	// Read from THIS Gateway's class, while SyncAllRoutes reads from the first
@@ -332,7 +345,7 @@ func (r *GatewayReconciler) refuseDedicatedPlane(
 			result, statusErr := r.handleResolveError(ctx, gateway, err,
 				"failed to read the GatewayClass tunnel policy for arbitration")
 
-			return result, true, statusErr
+			return result, true, false, statusErr
 		}
 
 		// Anything else is ambiguous — a missing GatewayClassConfig may be
@@ -341,7 +354,7 @@ func (r *GatewayReconciler) refuseDedicatedPlane(
 		// handed the holder's seat during a transient read failure and keep it
 		// afterwards. Nothing may advertise a tunnel whose ownership is
 		// unknown.
-		return ctrl.Result{}, true, err
+		return ctrl.Result{}, true, false, err
 	}
 
 	// One listing feeds both rules, so they judge the same Gateways.
@@ -351,18 +364,19 @@ func (r *GatewayReconciler) refuseDedicatedPlane(
 		// listing fails only on API reads. Give it a deterministic config error
 		// one day and the Gateway would requeue forever with no condition
 		// written, so route it through handleResolveError at that point.
-		return ctrl.Result{}, true, errors.Wrap(err, "listing managed Gateways")
+		return ctrl.Result{}, true, false, errors.Wrap(err, "listing managed Gateways")
 	}
 
-	if rejection := r.tunnelRejection(ctx, gateway, policy, gateways); rejection != nil {
+	rejection, exclusive := r.tunnelRejection(ctx, gateway, policy, gateways)
+	if rejection != nil {
 		r.reportTunnelRejection(ctx, gateway, *rejection)
 
-		return ctrl.Result{RequeueAfter: configErrorRequeueDelay, Priority: new(priorityGateway)}, true, nil
+		return ctrl.Result{RequeueAfter: configErrorRequeueDelay, Priority: new(priorityGateway)}, true, false, nil
 	}
 
 	result, handled := r.refuseOverQuota(ctx, gateway, policy.MaxDataPlanesPerNamespace, gateways)
 
-	return result, handled, nil
+	return result, handled, exclusive, nil
 }
 
 // refuseOverQuota reports a Gateway whose namespace already holds as many
@@ -805,7 +819,7 @@ func (r *GatewayReconciler) tunnelRejection(
 	gateway *gatewayv1.Gateway,
 	policy *config.TunnelPolicy,
 	gateways []*gatewayv1.Gateway,
-) *tunnelownership.Rejection {
+) (*tunnelownership.Rejection, bool) {
 	classTunnel := canonicalTunnelID(policy.TunnelID)
 
 	claims := collectTunnelClaims(ctx, gateways, r.ConfigResolver, classTunnel)
@@ -814,13 +828,14 @@ func (r *GatewayReconciler) tunnelRejection(
 	// or an operator who enabled sharing would see Gateways stuck
 	// Accepted=False while their routes were programmed perfectly.
 	rejections := tunnelownership.Arbitrate(classTunnel, policy.AllowSharedTunnels, claims)
+	key := gateway.Namespace + "/" + gateway.Name
 
-	rejection, ok := rejections[gateway.Namespace+"/"+gateway.Name]
+	rejection, ok := rejections[key]
 	if !ok {
-		return nil
+		return nil, tunnelownership.Exclusive(classTunnel, claims, rejections)[key]
 	}
 
-	return &rejection
+	return &rejection, false
 }
 
 // keepsTunnelAddress reports whether a Gateway refused for its configuration
@@ -939,7 +954,7 @@ func (r *GatewayReconciler) updateStatus(
 			return errors.Wrap(err, "building the merged listener view")
 		}
 
-		mergeErr = applyAttachedListenerSets(ctx, r.Client, &freshGateway, views)
+		mergeErr = applyAttachedListenerSets(ctx, r.Client, r.HostnameOwnership, &freshGateway, views)
 
 		tunnelHostname := cfg.TunnelID + cfArgotunnelSuffix
 		freshGateway.Status.Addresses = []gatewayv1.GatewayStatusAddress{
@@ -981,7 +996,12 @@ func (r *GatewayReconciler) applyTopLevelGatewayConditions(
 ) error {
 	_, _, clientCertErr := loadGatewayClientCertPEM(ctx, r.Client, gateway, r.checkSecretReferenceGrant)
 
-	accepted := gatewayAcceptedCondition(gwView, gateway, now)
+	hostnameRefused, refusalErr := gatewayHostnameRefusals(ctx, r.Client, r.HostnameOwnership, gateway)
+	if refusalErr != nil {
+		return refusalErr
+	}
+
+	accepted := gatewayAcceptedCondition(gwView, gateway, hostnameRefused, exclusiveTunnel(ctx), now)
 
 	programmedMessage := "Gateway programmed in Cloudflare Tunnel"
 	// No-API mode: programming is real (the proxy serves the routes), but the
@@ -1056,10 +1076,11 @@ func transientClientCertError(err error) error {
 func applyAttachedListenerSets(
 	ctx context.Context,
 	cli client.Client,
+	policy *hostnameownership.Policy,
 	gateway *gatewayv1.Gateway,
 	views *listenerViewCache,
 ) error {
-	count, err := summariseAttachedListenerSets(ctx, cli, gateway, views)
+	count, err := summariseAttachedListenerSets(ctx, cli, policy, gateway, views)
 	if err != nil {
 		return err
 	}
@@ -1216,9 +1237,11 @@ func (r *GatewayReconciler) buildOneListenerStatus(
 		supportedKinds = []gatewayv1.RouteGroupKind{}
 	}
 
-	acceptedCondition := buildListenerAcceptedCondition(listener.Protocol, gateway.Generation, now)
-	refuseInvalidNamespaceSelector(&acceptedCondition, listener.AllowedRoutes)
-	refuseListenerFilters(&acceptedCondition, listener.Filters)
+	acceptedCondition, err := r.listenerAcceptedCondition(ctx, gateway, listener, now)
+	if err != nil {
+		return gatewayv1.ListenerStatus{}, err
+	}
+
 	programmedCondition := buildListenerProgrammedCondition(gateway.Generation, now, &resolvedRefsCondition, &acceptedCondition)
 
 	conditions := []metav1.Condition{acceptedCondition, programmedCondition, resolvedRefsCondition}
@@ -1695,8 +1718,8 @@ func (r *GatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 
 	//nolint:wrapcheck // controller-runtime builder pattern
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&gatewayv1.Gateway{}).
+	return r.watchFilteredListenerTunnels(r.watchNamespaceLabels(ctrl.NewControllerManagedBy(mgr).
+		For(&gatewayv1.Gateway{}))).
 		// Watch GatewayClass for parametersRef changes
 		Watches(
 			&gatewayv1.GatewayClass{},
@@ -1852,11 +1875,12 @@ func (r *GatewayReconciler) getAllManagedGateways(ctx context.Context) []reconci
 
 // namespaceDataPlaneSiblings enqueues every opted-in Gateway in the event
 // object's namespace, so a Gateway whose verdict was changed by a SIBLING gets
-// its status rewritten. The cap is the only rule with that shape: tunnel
-// arbitration refuses the newcomer and leaves the holder's verdict alone, while
-// the cap is ordered oldest first, so a Gateway opting in with an older
-// creationTimestamp displaces the current newest holder — which nobody wrote
-// and For() therefore never delivers.
+// its status rewritten. Among the plane refusals the cap is the only rule with
+// that shape: tunnel arbitration refuses the newcomer and leaves the holder's
+// verdict alone, while the cap is ordered oldest first, so a Gateway opting in
+// with an older creationTimestamp displaces the current newest holder — which
+// nobody wrote and For() therefore never delivers. A filtered listener's
+// verdict also depends on other Gateways; filteredListenerGateways covers it.
 func (r *GatewayReconciler) namespaceDataPlaneSiblings(
 	ctx context.Context,
 	obj client.Object,
@@ -2232,32 +2256,34 @@ func servableListenerProtocol(protocol gatewayv1.ProtocolType) bool {
 func gatewayInvalidListeners(
 	listeners []gatewayv1.Listener,
 	conflicted map[gatewayv1.SectionName]bool,
+	hostnameRefused map[gatewayv1.SectionName]bool,
+	exclusive bool,
 ) (bool, bool, string) {
 	if len(listeners) == 0 {
 		return false, false, ""
 	}
 
-	invalid, unsupported, badSelector, filtered := 0, 0, 0, 0
+	invalid := 0
+	present := make(map[string]bool)
 
 	var conflictedNames, acceptedNames []string
 
 	for i := range listeners {
-		switch {
-		case conflicted[listeners[i].Name]:
+		if conflicted[listeners[i].Name] {
 			conflictedNames = append(conflictedNames, string(listeners[i].Name))
 			invalid++
-		case !servableListenerProtocol(listeners[i].Protocol):
-			unsupported++
-			invalid++
-		case routebinding.NamespaceSelectorInvalid(listeners[i].AllowedRoutes):
-			badSelector++
-			invalid++
-		case routebinding.ListenerFiltersSet(listeners[i].Filters):
-			filtered++
-			invalid++
-		default:
-			acceptedNames = append(acceptedNames, string(listeners[i].Name))
+
+			continue
 		}
+
+		if cause := listenerInvalidCause(&listeners[i], hostnameRefused, exclusive); cause != "" {
+			present[cause] = true
+			invalid++
+
+			continue
+		}
+
+		acceptedNames = append(acceptedNames, string(listeners[i].Name))
 	}
 
 	var causes []string
@@ -2266,17 +2292,13 @@ func gatewayInvalidListeners(
 		causes = append(causes, "Gateway has conflicted listeners: "+strings.Join(conflictedNames, ", "))
 	}
 
-	if unsupported > 0 {
-		causes = append(causes, "one or more listeners use a protocol this controller does not serve "+
-			"(only HTTP and HTTPS are supported)")
-	}
-
-	if badSelector > 0 {
-		causes = append(causes, "one or more listeners have an invalid allowedRoutes.namespaces.selector")
-	}
-
-	if filtered > 0 {
-		causes = append(causes, "one or more listeners set filters, which this controller does not support")
+	for _, cause := range []string{
+		listenerCauseUnsupported, listenerCauseSelector, listenerCauseOutsideSuffix, listenerCauseFilters,
+		listenerCauseFiltersNeedTunnel,
+	} {
+		if present[cause] {
+			causes = append(causes, cause)
+		}
 	}
 
 	if invalid > 0 && len(acceptedNames) > 0 {
@@ -2284,6 +2306,37 @@ func gatewayInvalidListeners(
 	}
 
 	return invalid > 0, invalid == len(listeners), strings.Join(causes, "; ")
+}
+
+// The causes gatewayInvalidListeners reports, in the order it reports them.
+const (
+	listenerCauseUnsupported = "one or more listeners use a protocol this controller does not serve " +
+		"(only HTTP and HTTPS are supported)"
+	listenerCauseSelector          = "one or more listeners have an invalid allowedRoutes.namespaces.selector"
+	listenerCauseFilters           = "one or more listeners set filters, which this controller does not support"
+	listenerCauseOutsideSuffix     = "one or more listeners have a hostname outside the namespace's allowed hostname suffix"
+	listenerCauseFiltersNeedTunnel = "one or more listeners set filters, which run only on a Gateway alone on a dedicated tunnel"
+)
+
+// listenerInvalidCause names why a non-conflicted listener is invalid, or ""
+// when it is valid.
+func listenerInvalidCause(listener *gatewayv1.Listener, hostnameRefused map[gatewayv1.SectionName]bool, exclusive bool) string {
+	filtersReason, _ := gatewayListenerFiltersRefusal(listener.Filters, exclusive)
+
+	switch {
+	case !servableListenerProtocol(listener.Protocol):
+		return listenerCauseUnsupported
+	case routebinding.NamespaceSelectorInvalid(listener.AllowedRoutes):
+		return listenerCauseSelector
+	case hostnameRefused[listener.Name]:
+		return listenerCauseOutsideSuffix
+	case filtersReason == ListenerReasonFiltersRequireDedicatedTunnel:
+		return listenerCauseFiltersNeedTunnel
+	case filtersReason != "":
+		return listenerCauseFilters
+	default:
+		return ""
+	}
 }
 
 // gatewayAcceptedCondition builds the Gateway-level Accepted condition. The
@@ -2295,6 +2348,8 @@ func gatewayInvalidListeners(
 func gatewayAcceptedCondition(
 	gwView *gatewayListenerView,
 	gateway *gatewayv1.Gateway,
+	hostnameRefused map[gatewayv1.SectionName]bool,
+	exclusive bool,
 	now metav1.Time,
 ) metav1.Condition {
 	accepted := metav1.Condition{
@@ -2310,7 +2365,7 @@ func gatewayAcceptedCondition(
 	// contributed by an attached ListenerSet carries its verdict on the
 	// ListenerSet's own status, not on the parent Gateway's Accepted condition.
 	conflicted := gatewayConflictedListeners(gwView)
-	if anyInvalid, allInvalid, message := gatewayInvalidListeners(gateway.Spec.Listeners, conflicted); anyInvalid {
+	if anyInvalid, allInvalid, message := gatewayInvalidListeners(gateway.Spec.Listeners, conflicted, hostnameRefused, exclusive); anyInvalid {
 		accepted.Reason = string(gatewayv1.GatewayReasonListenersNotValid)
 		accepted.Message = message
 

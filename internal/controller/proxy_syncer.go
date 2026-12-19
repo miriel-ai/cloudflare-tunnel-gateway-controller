@@ -28,6 +28,7 @@ import (
 
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/configtls"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/coregroup"
+	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/hostnameownership"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/ingress"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/logging"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/proxy"
@@ -59,16 +60,19 @@ const configMapKind = "ConfigMap"
 // pushes run lock-free, so a recorder must check that the document it
 // pushed is still the cached one before writing anything derived from it.
 type ProxySyncer struct {
-	clusterDomain        string
-	logger               *slog.Logger
-	pusher               *proxy.ConfigPusher
-	k8sClient            client.Client
-	backendValidator     proxy.BackendRefValidator
-	grpcBackendValidator proxy.BackendRefValidator
-	protocolResolver     proxy.BackendProtocolResolver
-	tlsResolver          proxy.BackendTLSResolver
-	gatewayCertLoader    gatewayClientCertLoader
-	syncMu               sync.Mutex
+	clusterDomain    string
+	logger           *slog.Logger
+	pusher           *proxy.ConfigPusher
+	k8sClient        client.Client
+	backendValidator proxy.BackendRefValidator
+	// gatewayBackendValidator checks a listener filter's cross-namespace
+	// reference, which a Gateway declares.
+	gatewayBackendValidator proxy.BackendRefValidator
+	grpcBackendValidator    proxy.BackendRefValidator
+	protocolResolver        proxy.BackendProtocolResolver
+	tlsResolver             proxy.BackendTLSResolver
+	gatewayCertLoader       gatewayClientCertLoader
+	syncMu                  sync.Mutex
 	// recordSeq is issued once per recorded outcome across every partition,
 	// under syncMu, and never reused, so a value observed by a replay cannot
 	// reappear on a partition recreated under the same key. Guarded by syncMu.
@@ -90,6 +94,10 @@ type ProxySyncer struct {
 	// (issue #332). Set by the manager after construction and shared with the
 	// other reconcilers. nil disables cross-reconcile reuse.
 	ViewStore *mergeViewStore
+
+	// HostnameOwnership, when set, keeps a listener whose hostname the policy
+	// does not allow in its namespace from owning any host for isolation.
+	HostnameOwnership *hostnameownership.Policy
 
 	// controllerName keeps another implementation's Gateways out of what this
 	// syncer serves. A route may also be attached to such a Gateway, and its
@@ -218,22 +226,23 @@ func NewProxySyncer(
 	refGrantValidator := referencegrant.NewValidator(k8sClient)
 
 	return &ProxySyncer{
-		clusterDomain:        clusterDomain,
-		logger:               logger.With("component", "proxy-syncer"),
-		defaultAuthToken:     authToken,
-		targets:              make(map[string]*pushTarget),
-		pusher:               proxy.NewConfigPusher(proxyPushClient(settings.tracing), authToken),
-		k8sClient:            k8sClient,
-		backendValidator:     newBackendRefValidator(refGrantValidator, "HTTPRoute"),
-		grpcBackendValidator: newBackendRefValidator(refGrantValidator, "GRPCRoute"),
-		protocolResolver:     recordingProtocolResolver(newBackendProtocolResolver(k8sClient)),
-		tlsResolver:          recordingTLSResolver(newBackendTLSResolver(k8sClient, settings.clusterTrustBundles)),
-		gatewayCertLoader:    newGatewayClientCertLoader(k8sClient, controllerName),
-		controllerName:       controllerName,
-		configAuthority:      settings.configAuthority,
-		tracing:              settings.tracing,
-		tlsPushers:           make(map[string]tlsPushTarget),
-		lookupHost:           net.DefaultResolver.LookupHost,
+		clusterDomain:           clusterDomain,
+		logger:                  logger.With("component", "proxy-syncer"),
+		defaultAuthToken:        authToken,
+		targets:                 make(map[string]*pushTarget),
+		pusher:                  proxy.NewConfigPusher(proxyPushClient(settings.tracing), authToken),
+		k8sClient:               k8sClient,
+		backendValidator:        newBackendRefValidator(refGrantValidator, "HTTPRoute"),
+		grpcBackendValidator:    newBackendRefValidator(refGrantValidator, "GRPCRoute"),
+		gatewayBackendValidator: newBackendRefValidator(refGrantValidator, "Gateway"),
+		protocolResolver:        recordingProtocolResolver(newBackendProtocolResolver(k8sClient)),
+		tlsResolver:             recordingTLSResolver(newBackendTLSResolver(k8sClient, settings.clusterTrustBundles)),
+		gatewayCertLoader:       newGatewayClientCertLoader(k8sClient, controllerName),
+		controllerName:          controllerName,
+		configAuthority:         settings.configAuthority,
+		tracing:                 settings.tracing,
+		tlsPushers:              make(map[string]tlsPushTarget),
+		lookupHost:              net.DefaultResolver.LookupHost,
 	}
 }
 
@@ -1501,7 +1510,8 @@ func (s *ProxySyncer) buildProxyConfig(
 	// bound listener covers is dropped (→ 404), and a route with no hostnames
 	// inherits the listener's hostname instead of becoming a catch-all. Rewrite
 	// in-memory before handing to the converter; the input routes are untouched.
-	routes, undecided, httpListeners := withEffectiveHostnames(ctx, s.k8sClient, s.controllerName, routes, views, certParents.http)
+	httpDeclared := declaredHostnamesOf(routes, func(route *gatewayv1.HTTPRoute) []gatewayv1.Hostname { return route.Spec.Hostnames })
+	routes, undecided, httpListeners := withEffectiveHostnames(ctx, s.k8sClient, s.controllerName, s.HostnameOwnership, routes, views, certParents.http)
 
 	// Convert to proxy config with cross-namespace validation, backend
 	// protocol resolution (e.g. h2c from Service appProtocol), and
@@ -1510,6 +1520,7 @@ func (s *ProxySyncer) buildProxyConfig(
 		s.clientCertResolver(certParents.http))
 	cfg.Diagnostics = append(cfg.Diagnostics, undecided...)
 	attachRuleListeners(cfg, httpListeners)
+	attachDeclaredHostnames(cfg, httpDeclared)
 
 	// Mark each invalid backendRef (a nonexistent Service) so the proxy returns
 	// 500 for that backend's traffic fraction instead of dialing a dead address
@@ -1531,12 +1542,14 @@ func (s *ProxySyncer) buildProxyConfig(
 		// is dropped, and a route with no hostnames inherits the listener's
 		// hostname instead of becoming a catch-all answering every Host
 		// (including hostnames owned by other routes).
-		grpcRoutes, undecided, grpcListeners = withEffectiveHostnamesGRPC(ctx, s.k8sClient, s.controllerName, grpcRoutes, views,
+		grpcDeclared := declaredHostnamesOf(grpcRoutes, func(route *gatewayv1.GRPCRoute) []gatewayv1.Hostname { return route.Spec.Hostnames })
+		grpcRoutes, undecided, grpcListeners = withEffectiveHostnamesGRPC(ctx, s.k8sClient, s.controllerName, s.HostnameOwnership, grpcRoutes, views,
 			certParents.grpc)
 
 		grpcCfg := proxy.ConvertGRPCRoutes(ctx, grpcRoutes, s.clusterDomain, s.grpcBackendValidator, s.protocolResolver, s.tlsResolver,
 			s.clientCertResolver(certParents.grpc))
 		attachRuleListeners(grpcCfg, grpcListeners)
+		attachDeclaredHostnames(grpcCfg, grpcDeclared)
 		cfg.Rules = append(cfg.Rules, grpcCfg.Rules...)
 		// Provenance MUST grow in lockstep with Rules (parallel slices) so the
 		// shadow detection below attributes every flattened rule correctly.
@@ -1580,7 +1593,7 @@ func (s *ProxySyncer) buildProxyConfig(
 	// attached to the most specific listener matching its host, port and
 	// scheme, so it needs every attached Gateway's listeners next to the
 	// per-rule attachments.
-	cfg.GatewayListeners = gatewayListeners(ctx, s.k8sClient, views, cfg.Rules)
+	cfg.GatewayListeners = gatewayListeners(ctx, s.k8sClient, views, s.HostnameOwnership, cfg.Rules)
 
 	// Cross-route shadow detection (#474) runs LAST, over the exact rule
 	// stream the router will serve — after hostname-intersection narrowing and
@@ -1588,6 +1601,10 @@ func (s *ProxySyncer) buildProxyConfig(
 	// flags. Status/observability only: the diagnostics ride the existing
 	// pipeline into a dedicated condition + Warning Event on the losing route.
 	cfg.Diagnostics = append(cfg.Diagnostics, proxy.DetectShadowedRules(cfg)...)
+
+	// After shadow detection: the guarded copies this makes of a rule share
+	// its matches and must not be reported as shadowing one another.
+	s.applyListenerFilters(ctx, cfg, views)
 
 	return cfg
 }
