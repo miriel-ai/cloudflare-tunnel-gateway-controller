@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net"
@@ -411,19 +412,7 @@ func writeUnavailable(writer http.ResponseWriter, req *http.Request, status int,
 
 // ServeHTTP implements http.Handler.
 func (h *Handler) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
-	// Stripped here rather than at each read so no downstream path — routing,
-	// the backend Host, the WebSocket upgrade clone — can reintroduce trust in
-	// a client-supplied header. See WithAllowXOriginalHost.
-	if !h.allowXOriginalHost {
-		req.Header.Del(originalHostHeader)
-		req.Header.Del(originalProtoHeader)
-		req.Header.Del(originalPortHeader)
-	}
-
-	// The rewrite marker is proxy-owned: a URLRewrite filter sets it later in
-	// this same call to record that it chose the Host. Dropping any inbound
-	// copy first keeps a client from forging that decision.
-	req.Header.Del(hostRewrittenHeader)
+	dropUntrustedHeaders(req, h.allowXOriginalHost)
 
 	writer, req, finishInstrumentation, metricsState := h.instrumentRequest(writer, req)
 
@@ -432,7 +421,13 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 	// After instrumentation, so the access log and span keep the path as sent.
 	canonicalizeRequestPath(req.URL)
 
-	result := h.router.Route(req)
+	input := h.router.prepare(req)
+
+	if runListenerChain(writer, req, input) {
+		return
+	}
+
+	result := h.router.routeWith(req, input)
 	if result == nil {
 		// A gRPC client reads its status from the grpc-status trailer, not the
 		// HTTP status; a bare HTTP 404 reaches it as "stream closed without
@@ -454,7 +449,7 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 	// (nil-safe; "" when metrics are disabled or no hostname matched).
 	metricsState.setHostname(result.MatchedHostname)
 
-	if writeRuleUnavailable(writer, req, result.Rule) {
+	if writeMatchedRuleUnavailable(writer, req, result, input) {
 		return
 	}
 
@@ -495,6 +490,36 @@ func (h *Handler) ServeHTTP(writer http.ResponseWriter, req *http.Request) {
 	}
 
 	h.proxyToBackend(writer, req, result)
+}
+
+// dropUntrustedHeaders removes the headers a client must not be able to set.
+func dropUntrustedHeaders(req *http.Request, allowXOriginalHost bool) {
+	// Stripped here rather than at each read so no downstream path — routing,
+	// the backend Host, the WebSocket upgrade clone — can reintroduce trust in
+	// a client-supplied header. See WithAllowXOriginalHost.
+	if !allowXOriginalHost {
+		req.Header.Del(originalHostHeader)
+		req.Header.Del(originalProtoHeader)
+		req.Header.Del(originalPortHeader)
+	}
+
+	// The rewrite marker is proxy-owned: a URLRewrite filter sets it later in
+	// this same call to record that it chose the Host. Dropping any inbound
+	// copy first keeps a client from forging that decision.
+	req.Header.Del(hostRewrittenHeader)
+}
+
+// writeMatchedRuleUnavailable answers a matched rule that must not be served:
+// a guarded rule whose listener chain did not allow this request, or a rule
+// with an UnavailableStatus. It reports whether it answered.
+func writeMatchedRuleUnavailable(writer http.ResponseWriter, req *http.Request, result *RouteResult, input *routeInput) bool {
+	if !guardSatisfied(result.guard, input) {
+		writeUnavailable(writer, req, http.StatusInternalServerError, listenerChainUnavailable)
+
+		return true
+	}
+
+	return writeRuleUnavailable(writer, req, result.Rule)
 }
 
 // grpcStatusUnimplemented is the gRPC status code (google.golang.org/grpc/codes
@@ -617,9 +642,9 @@ func (h *Handler) PruneTransports(activeKeys map[string]bool) {
 // TransportFactory hands out RoundTrippers from the Handler's shared
 // per-cert pool. Used by filters that need their own dial leg with the
 // same TLS / protocol / header-timeout semantics as the main backend
-// dial — chiefly the RequestMirror filter, which would otherwise dial
-// cleartext through the global mirrorClient and silently bypass any
-// BackendTLSPolicy attached to its destination.
+// dial: the RequestMirror filter, which would otherwise dial cleartext
+// through the global mirrorClient and silently bypass any BackendTLSPolicy
+// attached to its destination, and the ExternalAuth filter.
 type TransportFactory func(host string, protocol BackendProtocol, backendTLS *BackendTLSConfig, headerTimeout time.Duration) http.RoundTripper
 
 // TransportFactory returns a closure over Handler.getTransport so
@@ -676,15 +701,17 @@ func (h *Handler) instrumentRequest(
 	var (
 		snapshot *accessLogSnapshot
 		start    time.Time
+		auth     *externalAuthOutcome
 	)
 
 	if h.accessLog != nil {
 		snapshot, start = newAccessLogSnapshot(req, h.accessLogStripQuery)
+		req, auth = withExternalAuthOutcome(req)
 	}
 
 	finish := func() {
 		if h.accessLog != nil {
-			h.maybeEmitAccessLog(counted, req, snapshot, start)
+			h.maybeEmitAccessLog(counted, req, snapshot, start, auth)
 		}
 
 		if h.tracingEnabled {
@@ -1024,7 +1051,7 @@ func joinBackendBasePath(base, reqPath string) string {
 //
 // The wrap is applied here at the use site, NOT stored in the pool: the pool
 // caches the underlying *http.Transport, which is what
-// PruneTransports needs to reach for CloseIdleConnections. otelhttp.Transport
+// PruneTransports needs to reach for CloseIdleConnections. The otelhttp wrapper
 // does not expose CloseIdleConnections, so caching the wrapper would leak idle
 // connections on eviction.
 func (h *Handler) backendTransport(host string, protocol BackendProtocol, backendTLS *BackendTLSConfig, headerTimeout time.Duration) http.RoundTripper {
@@ -1422,10 +1449,14 @@ func isHTTPUpgradeRequest(req *http.Request) bool {
 	return httpguts.HeaderValuesContainsToken(req.Header.Values("Connection"), "upgrade")
 }
 
-// writeRedirectResponse writes a short-circuit redirect response.
+// writeRedirectResponse writes a response a filter short-circuited with.
 func writeRedirectResponse(writer http.ResponseWriter, resp *http.Response) {
 	copyHeaderValues(writer.Header(), resp.Header)
 	writer.WriteHeader(resp.StatusCode)
+
+	if resp.Body != nil {
+		_, _ = io.Copy(writer, resp.Body)
+	}
 }
 
 // copyHeaderValues performs a shallow copy of src into dst, preserving

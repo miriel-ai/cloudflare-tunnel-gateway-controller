@@ -379,6 +379,25 @@ Profiles: `GATEWAY-HTTP`, `GATEWAY-GRPC`.
 
 `hack/conformance-setup.sh --per-gateway-planes --test` runs the suite with a dedicated data plane for every suite Gateway, from a default GatewayConfig the script creates in `gateway-conformance-infra`, and claims `GatewayInfrastructure`. Every plane registers on the one test tunnel, and Cloudflare caps a tunnel at [25 replicas](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/configure-tunnels/tunnel-availability/deploy-replicas/). The mode therefore runs the shared proxy and each plane at one replica and the suite at `-parallel 4`, and it takes longer because every Gateway waits for its plane before `Programmed`. It cannot run the e2e suite, whose Gateways live in namespaces without the default GatewayConfig.
 
+### Running the Suite from GitHub Actions
+
+The `Conformance (live tunnel)` workflow (`.github/workflows/conformance.yaml`) runs `hack/conformance-setup.sh --test` on a GitHub runner against the test tunnel, for when the suite cannot run from your own network. It starts only by hand, and starting it needs write access to the repository:
+
+```bash
+# Test a branch with the workflow from the default branch (works for any branch)
+gh workflow run conformance.yaml --field branch=<branch> --field mode=shared
+
+# Per-Gateway data planes (adds --per-gateway-planes)
+gh workflow run conformance.yaml --field branch=<branch> --field mode=per-gateway-planes
+
+# Run the branch's own copy of the workflow (the branch must contain it)
+gh workflow run conformance.yaml --ref <branch> --field mode=shared
+```
+
+The job builds the images from the tested branch and runs the suite once, with no automatic retry. Its summary page shows the branch and commit, the PASS/FAIL/SKIP counts of leaf tests, the failed tests, and the setup script's `ERROR:` lines when the run stopped before the suite. The full log, with the cluster diagnostics the script dumps on failure, and the YAML conformance report are uploaded as an artifact kept for 7 days, with the secret values replaced by `***`.
+
+The workflow shares the `live-test-tunnel` concurrency group with the scheduled e2e workflow, so the two never run on the tunnel at once. A group holds one running and one pending run, and a newer dispatch cancels the pending one, whichever workflow it belongs to. If the weekly scheduled e2e run is waiting behind a conformance run, another dispatch cancels it; a cancelled run files no issue, so that week has no e2e result. Start one run at a time. A local run against the same tunnel is outside the group and makes both flake.
+
 ## Live-Tunnel Coverage Matrix
 
 What actually gets exercised against a real Cloudflare Tunnel, and by which suite. "Conformance" is the official Gateway API suite (`test/conformance`, both profiles); "e2e" is the custom suite (`test/e2e`). Features marked unit-only are the deliberate residue — each carries a reason.
@@ -389,6 +408,7 @@ What actually gets exercised against a real Cloudflare Tunnel, and by which suit
 | Filters: header modifiers, redirects (301/302/303/307/308, port/scheme/path), rewrites, mirrors (multiple, percentage) | conformance + e2e | |
 | URLRewrite on a `backendRef` | conformance (`HTTPRouteBackendURLRewrite`, provisional) | per-backend rewrites under weighted splitting are unit-only (`backend_url_rewrite_test.go`): the suite's route has one backend per rule |
 | CORS filter | conformance | `SupportHTTPRouteCORS` |
+| ExternalAuth filter (HTTP, rule level) | e2e (`TestExternalAuthThroughEdge`) | the vendored suite has no ExternalAuth test; skipped on a Standard-channel CRD, which rejects the filter type |
 | Timeouts (request / backendRequest) | conformance | explicit-`0s` disable semantics pinned by unit tests |
 | Retries (codes / attempts / backoff, timeout split, body replay) | conformance (`HTTPRouteRetry`, `HTTPRouteRetryConnectionError`, and the provisional `HTTPRouteRetryWithRequestTimeout` / `HTTPRouteRetryWithBackendTimeout`) covers codes, attempts, connection errors and the timeout split | backoff and body replay are unit-only (`retry_test.go`, including `TestRetry_TunnelMode`): the vendored suite has no test for them |
 | Weighted traffic splitting | conformance + e2e | e2e asserts a deliberately wide proportion bound (`test/e2e/e2e_test.go`) — weighted selection is binomial sampling, so tight bounds flake by variance alone |
@@ -407,6 +427,8 @@ What actually gets exercised against a real Cloudflare Tunnel, and by which suit
 | ListenerSet `allowedListeners` Selector delegation | e2e (`TestListenerSetSelectorDelegation`) | matching namespace accepted, non-matching rejected `NotAllowed` |
 | Hostname-ownership ValidatingAdmissionPolicy | e2e (`TestHostnameOwnershipPolicyEndToEnd`) | chart-rendered artifact; shared vector table with the controller-layer unit tests |
 | Hostname-ownership controller layer | unit (`internal/hostnameownership`, `route_syncer_ownership_test.go`) | same vector table as the admission e2e — drift guard |
+| Listener hostname ownership, admission | e2e (`TestListenerHostnameOwnershipPolicyEndToEnd`) | dry-run Gateway and ListenerSet writes against the chart-rendered policy; shared `ListenerVectors` table |
+| Listener hostname ownership, controller | unit (`internal/hostnameownership`, `internal/routebinding`, `listener_hostname_ownership_test.go`) | listener status, route binding and listener isolation |
 | Proxy data-plane metrics (`/metrics`, merged cloudflared exposition) | e2e (`TestProxyMetricsEndpoint`) | counters asserted after live tunnel traffic |
 | Per-Gateway data plane (render, Programmed gating, traffic, GC) | e2e (`TestPerGatewayDataPlaneEndToEnd`) | reuses the suite tunnel (same-tunnel union path); distinct-tunnel isolation is unit-tested (`route_syncer_partition_sync_test.go`) |
 | Tunnel-ownership refusal (class tunnel claimed by a dedicated Gateway) | unit (`internal/tunnelownership`) + e2e (`TestTunnelOwnershipRefusesClassTunnelClaim`) | the e2e turns `allowSharedTunnels` off for its own duration, so it relies on the live e2e tests running serially |

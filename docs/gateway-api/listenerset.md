@@ -150,7 +150,7 @@ spec:
 | `Accepted` | `False` | `HostnameConflict` | Same `(port, hostname)` claimed by a Gateway listener or by an entry of an earlier ListenerSet |
 | `Accepted` | `False` | `ProtocolConflict` | Different protocol claimed for the same port |
 | `Accepted` | `False` | `UnsupportedValue` | `allowedRoutes.namespaces.from` is `Selector` and the selector is missing or does not parse, so the entry admits no route. The message says the selector is invalid without quoting it; `Programmed` is `False` with reason `Invalid` |
-| `Accepted` | `False` | `UnsupportedValue` | The entry's `filters.requests` lists a pre-routing filter, which this controller does not run, so the entry admits no route ([details](limitations.md#pre-routing-listener-filters-are-refused)); `Programmed` is `False` with reason `Invalid` |
+| `Accepted` | `False` | `UnsupportedValue` | The entry's `filters.requests` lists a pre-routing filter, which this controller does not run on a ListenerSet entry, so the entry admits no route ([details](limitations.md#pre-routing-listener-filters)); `Programmed` is `False` with reason `Invalid` |
 | `Programmed` | `True` | `Programmed` | Entry programmed; routes can bind |
 | `Conflicted` | `True` | `HostnameConflict` / `ProtocolConflict` | Conflict surfaced |
 | `Conflicted` | `False` | `NoConflicts` | Entry has no conflicts |
@@ -181,5 +181,7 @@ This is an external-dns behaviour, not a controller limitation — the controlle
 ## Tunnel-specific notes
 
 Cloudflare Tunnel is a single ingress point — `protocol` and `tls` on Gateway listeners are accepted for spec compliance but the real TLS termination happens at Cloudflare's edge, while `port` selects the requests a listener serves ([listener ports and schemes](limitations.md#listener-ports-and-schemes)). The same constraint applies to ListenerSet listeners: per-ListenerSet TLS certificate refs are validated for status (`ResolvedRefs`, including ReferenceGrant for cross-namespace refs), never served — TLS terminates at the Cloudflare edge with Cloudflare's certificates, and parent listener secrets are never readable through a child ListenerSet. TCP and UDP listeners are not supported.
+
+With [hostname-ownership enforcement](../guides/multi-tenancy.md#enforcing-hostname-ownership) on, each entry's hostname is judged by the ListenerSet's own namespace. An entry outside that namespace's suffix is `Accepted=False` with reason `HostnameNotPermitted`, unless it also loses a hostname or protocol conflict to an earlier listener, which is then reported instead. Either way it admits no route and owns no host on the parent Gateway, and a later entry with the same hostname and port does not conflict with it. A ListenerSet whose every entry is refused is not counted in the Gateway's `attachedListenerSets`.
 
 For the full tenant self-service pattern (Selector delegation, hostname-ownership enforcement, collision detection), see the [Multi-Tenancy guide](../guides/multi-tenancy.md).
