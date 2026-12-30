@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"maps"
+	"net/netip"
 	"slices"
 	"strings"
 	"time"
@@ -97,6 +98,13 @@ type GatewayInfraReconciler struct {
 	// only the shared proxy. When false a previously-rendered (owned) policy is
 	// deleted.
 	RenderNetworkPolicy bool
+	// CloudflareIPRanges are the edge peers of the restricted egress policy a
+	// class's restrictPerGatewayEgress asks for.
+	CloudflareIPRanges []netip.Prefix
+	// EgressAdvisory is set while the shared proxy runs with restricted
+	// egress; dedicated planes of a class that does not restrict them then get
+	// a one-off advisory. Nil emits none.
+	EgressAdvisory *EgressAdvisory
 	// TriggerRouteSync runs a full route sync (cache + push to every
 	// partition). It is invoked when a data plane's spec is created or changed
 	// so the new partition's config is built and delivered — a per-Gateway
@@ -203,6 +211,8 @@ func (r *GatewayInfraReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err != nil {
 		return r.handleResolveError(ctx, &gateway, err)
 	}
+
+	r.adviseOnEgress(ctx, &gateway, perGateway.RestrictEgress)
 
 	return r.renderWithConfigTLS(ctx, &gateway, perGateway)
 }
@@ -403,6 +413,58 @@ func (r *GatewayInfraReconciler) noProxyImage(
 	return true
 }
 
+// applyPlaneObjects applies the plane's Deployment, Service, autoscaler and
+// NetworkPolicy, and returns what happened to the Deployment. A plane whose
+// class restricts egress gets its policy first, so it never runs without it.
+func (r *GatewayInfraReconciler) applyPlaneObjects(
+	ctx context.Context,
+	gateway *gatewayv1.Gateway,
+	input *render.Input,
+	restrictEgress bool,
+) (controllerutil.OperationResult, error) {
+	var deploymentOp controllerutil.OperationResult
+
+	steps := []func() error{
+		func() error {
+			op, err := r.applyDeployment(ctx, gateway, input)
+			deploymentOp = op
+
+			return err
+		},
+		func() error {
+			_, err := r.applyService(ctx, gateway, input)
+
+			return err
+		},
+		func() error {
+			_, err := r.applyAutoscaler(ctx, gateway, input)
+
+			return err
+		},
+	}
+
+	policy := func() error {
+		_, err := r.applyNetworkPolicy(ctx, gateway, restrictEgress)
+
+		return err
+	}
+	if restrictEgress {
+		steps = append([]func() error{policy}, steps...)
+	} else {
+		steps = append(steps, policy)
+	}
+
+	for _, step := range steps {
+		if err := step(); err != nil {
+			r.event(gateway, corev1.EventTypeWarning, eventReasonRenderFailed, err.Error())
+
+			return deploymentOp, err
+		}
+	}
+
+	return deploymentOp, nil
+}
+
 // applyRendered creates or updates the per-Gateway resources to match the
 // rendered desired state.
 func (r *GatewayInfraReconciler) applyRendered(
@@ -420,28 +482,8 @@ func (r *GatewayInfraReconciler) applyRendered(
 		ConfigTLSSecretName: configTLSSecret,
 	}
 
-	deploymentOp, err := r.applyDeployment(ctx, gateway, &input)
+	deploymentOp, err := r.applyPlaneObjects(ctx, gateway, &input, perGateway.RestrictEgress)
 	if err != nil {
-		r.event(gateway, corev1.EventTypeWarning, eventReasonRenderFailed, err.Error())
-
-		return err
-	}
-
-	if _, err := r.applyService(ctx, gateway, &input); err != nil {
-		r.event(gateway, corev1.EventTypeWarning, eventReasonRenderFailed, err.Error())
-
-		return err
-	}
-
-	if _, err := r.applyAutoscaler(ctx, gateway, &input); err != nil {
-		r.event(gateway, corev1.EventTypeWarning, eventReasonRenderFailed, err.Error())
-
-		return err
-	}
-
-	if _, err := r.applyNetworkPolicy(ctx, gateway); err != nil {
-		r.event(gateway, corev1.EventTypeWarning, eventReasonRenderFailed, err.Error())
-
 		return err
 	}
 
@@ -632,12 +674,14 @@ func (r *GatewayInfraReconciler) applyService(
 	return operation, nil
 }
 
-// applyNetworkPolicy renders and applies the ingress-only NetworkPolicy that
-// locks the proxy's config-API port to the controller (+ monitoring)
-// namespaces — network-layer defense-in-depth on top of the bearer token.
+// applyNetworkPolicy renders and applies the NetworkPolicy that locks the
+// proxy's config-API port to the controller (+ monitoring) namespaces —
+// network-layer defense-in-depth on top of the bearer token — and, when the
+// class restricts egress, the proxy's egress too.
 func (r *GatewayInfraReconciler) applyNetworkPolicy(
 	ctx context.Context,
 	gateway *gatewayv1.Gateway,
+	restrictEgress bool,
 ) (controllerutil.OperationResult, error) {
 	// Opted out (chart proxy.networkPolicy.enabled: false): render nothing and
 	// delete any policy we previously rendered, mirroring the HPA opt-out. The
@@ -648,12 +692,14 @@ func (r *GatewayInfraReconciler) applyNetworkPolicy(
 		})
 	}
 
-	desired := render.ProxyNetworkPolicy(render.NetworkPolicyInput{
+	desired := render.ProxyNetworkPolicy(&render.NetworkPolicyInput{
 		Gateway:                     gateway,
 		ControllerNamespace:         r.ControllerNamespace,
 		MonitoringNamespaceSelector: r.MonitoringNamespaceSelector,
 		ControllerPodSelector:       r.ControllerPodSelector,
 		ConfigAPIPort:               r.RenderDefaults.ConfigAPIPort,
+		RestrictEgress:              restrictEgress,
+		CloudflareIPRanges:          r.CloudflareIPRanges,
 	})
 
 	existing := &networkingv1.NetworkPolicy{

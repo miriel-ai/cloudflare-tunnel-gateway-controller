@@ -38,13 +38,23 @@ tests:
             resources: ["leases"]
           any: true
 
-  # Leader election off (the default): the controller never touches a Lease,
-  # so no lease RBAC is rendered at all.
-  - it: should render no leases Role or RoleBinding with default values
+  # Leader election off: the controller never touches a Lease, so no lease
+  # RBAC is rendered at all.
+  - it: should render no leases Role or RoleBinding when leader election is disabled
+    set:
+      leaderElection:
+        enabled: false
     template: role-leases.yaml
     asserts:
       - hasDocuments:
           count: 0
+
+  # Leader election is on by default, so the default render carries the Role.
+  - it: should render the leases Role and RoleBinding with default values
+    template: role-leases.yaml
+    asserts:
+      - hasDocuments:
+          count: 2
 
   - it: should render a namespaced leases Role and RoleBinding when leader election is enabled
     set:

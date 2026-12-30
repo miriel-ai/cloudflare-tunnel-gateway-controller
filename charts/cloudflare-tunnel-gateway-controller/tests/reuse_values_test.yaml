@@ -54,10 +54,9 @@ tests:
       proxy:
         mirror: null
     asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: "--mirror-max-in-flight"
-          any: true
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--mirror-max-in-flight(=|$)
 
   - it: should leave the mirror cap unset on the shared proxy
     template: deployment-proxy.yaml
@@ -82,6 +81,7 @@ tests:
           name: cloudflare-credentials
         allowSharedTunnels: null
         maxDataPlanesPerNamespace: null
+        restrictPerGatewayEgress: null
         perGatewayDataPlanes: null
       networkPolicy:
         enabled: true
@@ -132,9 +132,12 @@ tests:
     set:
       hostnameOwnershipPolicy: null
     asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: "--hostname-ownership-enforce=true"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--hostname-ownership-enforce(=(1|t|T|TRUE|true|True))?$"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[*].name
+          pattern: "^CF_HOSTNAME_OWNERSHIP_ENFORCE$"
 
   - it: should render no rule-name admission policy when the values carry no ruleNameUniquenessPolicy
     template: validatingadmissionpolicy.yaml

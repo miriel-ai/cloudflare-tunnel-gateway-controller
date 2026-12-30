@@ -6,7 +6,7 @@
 # controller take or delete other components' leader-election leases
 # (kube-controller-manager, kube-scheduler, ...) and stall them. create is not
 # scopable by resourceNames, so the Role covers the namespace's Leases rather
-# than just {{ .Values.leaderElection.leaseName }}.
+# than just {{ .Values.leaderElection.leaseName | default (printf "%s-leader" (include "cf-tunnel-gw-ctrl.fullname" .)) }}.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

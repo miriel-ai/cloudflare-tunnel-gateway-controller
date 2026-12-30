@@ -45,14 +45,22 @@ spec:
           image: {{ include "cf-tunnel-gw-ctrl.imageRef" (dict "image" .Values.proxy.image "appVersion" .Chart.AppVersion) | quote }}
           imagePullPolicy: {{ .Values.proxy.image.pullPolicy }}
           env:
+            {{- if .Values.proxy.tunnelTokenFromFile }}
             # The connector token is a mounted Secret file (see the
             # tunnel-token volume below), never a secretKeyRef env: an env
             # token sits in /proc/<pid>/environ for the pod's whole life and
             # is routinely captured by crash dumps and debug tooling. The
             # proxy reads it once at start, like upstream cloudflared's
-            # --token-file.
+            # --token-file. Needs a proxy image that supports it.
             - name: TUNNEL_TOKEN_FILE
               value: /etc/cf-proxy/tunnel-token/tunnel-token
+            {{- else }}
+            - name: TUNNEL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "proxy.tunnelTokenSecretRef.name is required" .Values.proxy.tunnelTokenSecretRef.name | quote }}
+                  key: {{ .Values.proxy.tunnelTokenSecretRef.key | default "tunnel-token" | quote }}
+            {{- end }}
             - name: PROXY_CONFIG_ADDR
               value: ":{{ .Values.proxy.configAPIPort }}"
             - name: PROXY_ADDR
@@ -71,12 +79,21 @@ spec:
             # internal/controller/proxy_auth_secret.go) -- not chart
             # templating, so it's correct under GitOps controllers that
             # render client-side (a template-time `lookup` cannot see prior
-            # state there). Like the connector token above, it is a mounted
-            # Secret file (the auth-token volume below), never a secretKeyRef
-            # env (MIR-1692); the controller's own pod references the Secret
-            # through neither mechanism.
+            # state there). With proxy.tunnelTokenFromFile it is, like the
+            # connector token above, a mounted Secret file (the auth-token
+            # volume below) rather than a secretKeyRef env (MIR-1692); the
+            # controller's own pod references the Secret through neither
+            # mechanism.
+            {{- if .Values.proxy.tunnelTokenFromFile }}
             - name: PROXY_AUTH_TOKEN_FILE
               value: /etc/cf-proxy/auth-token/auth-token
+            {{- else }}
+            - name: PROXY_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "cf-tunnel-gw-ctrl.proxyAuthTokenSecretName" . }}
+                  key: {{ .Values.proxy.authTokenSecretRef.key | default "auth-token" }}
+            {{- end }}
             {{- with .Values.proxy.websocket.dialTimeout }}
             - name: PROXY_WS_DIAL_TIMEOUT
               value: {{ . | quote }}
@@ -129,18 +146,22 @@ spec:
             - name: PROXY_TRACING_SAMPLE_RATE
               value: {{ .Values.proxy.tracing.sampleRate | quote }}
             {{- end }}
+          {{- if or .Values.proxy.tunnelTokenFromFile (eq (include "cf-tunnel-gw-ctrl.configAPITLSEnabled" .) "true") }}
           volumeMounts:
+            {{- if .Values.proxy.tunnelTokenFromFile }}
             - name: tunnel-token
               mountPath: /etc/cf-proxy/tunnel-token
               readOnly: true
             - name: auth-token
               mountPath: /etc/cf-proxy/auth-token
               readOnly: true
+            {{- end }}
             {{- if (eq (include "cf-tunnel-gw-ctrl.configAPITLSEnabled" .) "true") }}
             - name: config-tls
               mountPath: /etc/cf-proxy/config-tls
               readOnly: true
             {{- end }}
+          {{- end }}
           ports:
             - name: config-api
               containerPort: {{ .Values.proxy.configAPIPort }}
@@ -183,15 +204,17 @@ spec:
           {{- end }}
           resources:
             {{- toYaml .Values.proxy.resources | nindent 12 }}
+      {{- if or .Values.proxy.tunnelTokenFromFile (eq (include "cf-tunnel-gw-ctrl.configAPITLSEnabled" .) "true") }}
       volumes:
+        {{- if .Values.proxy.tunnelTokenFromFile }}
         # Only the token key is projected, so unrelated keys in the Secret
         # never land on the pod's filesystem; the fixed file name keeps the
         # mounted path independent of the (configurable) Secret key.
         - name: tunnel-token
           secret:
-            secretName: {{ required "proxy.tunnelTokenSecretRef.name is required" .Values.proxy.tunnelTokenSecretRef.name }}
+            secretName: {{ required "proxy.tunnelTokenSecretRef.name is required" .Values.proxy.tunnelTokenSecretRef.name | quote }}
             items:
-              - key: {{ .Values.proxy.tunnelTokenSecretRef.key | default "tunnel-token" }}
+              - key: {{ .Values.proxy.tunnelTokenSecretRef.key | default "tunnel-token" | quote }}
                 path: tunnel-token
         # When the controller generates this Secret (no bring-your-own
         # authTokenSecretRef), it does so as one of its first startup actions;
@@ -203,6 +226,7 @@ spec:
             items:
               - key: {{ .Values.proxy.authTokenSecretRef.key | default "auth-token" }}
                 path: auth-token
+        {{- end }}
         {{- if (eq (include "cf-tunnel-gw-ctrl.configAPITLSEnabled" .) "true") }}
         # The controller creates this Secret on its first issuance pass, run by
         # the elected replica when leader election is on; until then the pod
@@ -211,6 +235,7 @@ spec:
           secret:
             secretName: {{ include "cf-tunnel-gw-ctrl.proxyConfigTLSSecretName" . }}
         {{- end }}
+      {{- end }}
       {{- with .Values.proxy.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

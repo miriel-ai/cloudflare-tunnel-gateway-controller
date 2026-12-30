@@ -58,16 +58,28 @@ App Version: {{ .Chart.AppVersion }}
 {{- if .Values.gatewayClassConfig.create }}
 
   📋 GatewayClassConfig: Configuration is managed via GatewayClassConfig CRD.
-{{- if .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.name }}
+{{- if not .Values.gatewayClassConfig.noAPIMode }}
      Ensure your Cloudflare credentials Secret exists:
        kubectl get secret {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.name }} -n {{ .Values.gatewayClassConfig.cloudflareCredentialsSecretRef.namespace | default (include "cf-tunnel-gw-ctrl.namespace" .) }}
 {{- else }}
-     No Cloudflare credentials Secret is referenced (no-API mode): the
+     gatewayClassConfig.noAPIMode is on (no Cloudflare credentials Secret): the
      shared data plane makes no Cloudflare API calls and its tunnel's
      dashboard-only ingress document goes unmanaged. (A per-Gateway
      plane with its own GatewayConfig credentials override still calls
      the API.)
 {{- end }}
+{{- end }}
+
+{{- if and (gt (.Values.replicaCount | int) 1) (not .Values.leaderElection.enabled) }}
+
+  ⚠️  Warning: replicaCount={{ .Values.replicaCount }} with leader election off.
+     All {{ .Values.replicaCount }} controller pods reconcile at the same time, all the time:
+     each pushes proxy config, writes Gateway and route status, and, unless
+     no-API mode is on, writes the tunnel ingress document, with nothing to
+     order them. Run one replica, or enable leader election so only the
+     elected pod acts:
+       leaderElection:
+         enabled: true
 {{- end }}
 
 {{- if and (gt (.Values.replicaCount | int) 1) (not (.Values.podDisruptionBudget | default dict).enabled) }}

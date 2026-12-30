@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"maps"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -15,6 +16,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,6 +32,7 @@ import (
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/api/v1alpha1"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/cfmetrics"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/config"
+	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/configtls"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/hostnameownership"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/logging"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/render"
@@ -168,6 +172,15 @@ type Config struct {
 	// proxy.allowXOriginalHost does for the shared plane.
 	ProxyAllowXOriginalHost bool
 
+	// ProxyTokenFromFile renders per-Gateway data planes with the connector
+	// token as a mounted file named by TUNNEL_TOKEN_FILE rather than a
+	// TUNNEL_TOKEN env var (--proxy-token-from-file, the chart's
+	// proxy.tunnelTokenFromFile). The config-API bearer token moves with it,
+	// as a mounted file named by PROXY_AUTH_TOKEN_FILE. Off by default: it
+	// needs a proxy image that supports TUNNEL_TOKEN_FILE and
+	// PROXY_AUTH_TOKEN_FILE.
+	ProxyTokenFromFile bool
+
 	// HostnameOwnershipEnforce enables the controller-side layer of the
 	// per-namespace hostname-ownership policy (#475): routes whose hostnames
 	// fall outside their namespace's allowed suffix are rejected at binding
@@ -203,6 +216,16 @@ type Config struct {
 	// shared proxy.
 	RenderNetworkPolicy bool
 
+	// CloudflareIPRanges (CIDRs) are the edge peers of the restricted egress
+	// policy rendered for the dedicated planes of a class that sets
+	// restrictPerGatewayEgress. The chart wires its networkPolicy.cloudflareIpRanges.
+	CloudflareIPRanges []string
+
+	// SharedProxyEgressRestricted reports that the shared proxy runs with
+	// restricted egress. The chart wires proxy.networkPolicy.enabled AND
+	// proxy.networkPolicy.egressRestricted.
+	SharedProxyEgressRestricted bool
+
 	// ProxyImage is the container image for per-Gateway rendered proxy
 	// Deployments (GatewayConfig data planes). The chart wires it to the
 	// release's proxy image; GatewayConfig.spec.image overrides per Gateway.
@@ -229,11 +252,11 @@ type Config struct {
 
 	// ProxyDeploymentName, when set, restricts the token-rotation roll to
 	// the one Deployment of that name within the label matches. The chart
-	// always passes its own proxy's name: the label alone matches every
-	// release's proxy sharing the namespace, and another release's is not
-	// this controller's to roll (under the namespace-scoped RBAC of
-	// MIR-1607, patching it is Forbidden too). Empty keeps label-only
-	// selection for hand-built installs.
+	// passes its own proxy's name when perGatewayDataPlanes.enabled=false:
+	// the label alone matches every release's proxy sharing the namespace,
+	// and under that mode's namespace-scoped RBAC patching another release's
+	// is Forbidden. Empty keeps label-only selection, the chart default and
+	// hand-built installs.
 	ProxyDeploymentName string
 
 	// Tracing enables OpenTelemetry instrumentation of the controller's
@@ -257,7 +280,8 @@ type Config struct {
 	// per-Gateway planes are off, matching the namespaced Roles it then
 	// installs in place of the cluster-wide Secret grant: the release
 	// namespace plus the explicitly listed ones (Cloudflare credentials,
-	// listener certificateRefs, BackendTLSPolicy CA Secrets). A Secret read
+	// listener certificateRefs and the Gateway backend client certificate,
+	// spec.tls.backend.clientCertificateRef). A Secret read
 	// outside the list fails closed. Empty keeps the cluster-wide cache.
 	SecretNamespaces []string
 }
@@ -310,38 +334,9 @@ func Run(ctx context.Context, cfg *Config) error {
 		},
 	}
 
-	// Scope the Secret cache to the configured namespaces (MIR-1607): with
-	// per-Gateway planes off, the chart grants Secret reads through namespaced
-	// Roles instead of a cluster-wide rule, and the informers must match —
-	// a cluster-wide Secret watch would be Forbidden at runtime, and a scoped
-	// RBAC with an unscoped cache would still hold every Secret the API
-	// returns. A cached read outside the list fails closed.
-	if namespaces := secretCacheNamespaces(cfg.SecretNamespaces); namespaces != nil {
-		mgrOptions.Cache = cache.Options{
-			ByObject: map[client.Object]cache.ByObject{
-				&corev1.Secret{}: {Namespaces: namespaces},
-			},
-		}
-		// An out-of-scope cached read must be a deterministic NotFound-style
-		// refusal of the reference, isolated to the Gateway/route that made
-		// it — not the cache's plain error, which every consumer would treat
-		// as transient and retry forever (see newSecretScopeClient).
-		mgrOptions.NewClient = newSecretScopeClient
+	scopeSecretCache(&mgrOptions, cfg.SecretNamespaces, logger)
 
-		logger.Info("secret cache scoped to explicit namespaces",
-			"namespaces", slices.Sorted(maps.Keys(namespaces)))
-	}
-
-	if cfg.LeaderElect {
-		mgrOptions.LeaderElection = true
-		mgrOptions.LeaderElectionID = cfg.LeaderElectName
-		mgrOptions.LeaderElectionNamespace = cfg.LeaderElectNS
-
-		logger.Info("leader election enabled",
-			"id", cfg.LeaderElectName,
-			"namespace", cfg.LeaderElectNS,
-		)
-	}
+	applyLeaderElection(&mgrOptions, cfg, logger)
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), mgrOptions)
 	if err != nil {
@@ -385,14 +380,8 @@ func Run(ctx context.Context, cfg *Config) error {
 	// Determine default namespace for secret lookups
 	defaultNamespace := getControllerNamespace()
 
-	// Create config resolver. When tracing is on, instrument the Cloudflare
-	// API client so outbound API calls emit client spans.
-	var resolverOpts []config.ResolverOption
-	if cfg.Tracing {
-		resolverOpts = append(resolverOpts, config.WithCloudflareTracing())
-	}
-
-	configResolver := config.NewResolver(mgr.GetClient(), defaultNamespace, metricsCollector, resolverOpts...)
+	deps := newInfraDeps(cfg, logger, mgr.GetClient(), defaultNamespace, metricsCollector)
+	configResolver := deps.resolver
 
 	// Create base logger for component injection
 	// Uses slog.Default() which can be configured with TraceHandler at startup
@@ -428,13 +417,27 @@ func Run(ctx context.Context, cfg *Config) error {
 		return errors.Wrap(err, "failed to setup gateway controller")
 	}
 
-	gatewayInfraReconciler, err := setupGatewayInfraReconciler(mgr, cfg, configResolver, configTLS, defaultNamespace)
+	deps.scheme = mgr.GetScheme()
+	deps.recorder = mgr.GetEventRecorder("gateway-infra-controller")
+
+	if configTLS != nil {
+		deps.configAuthority = configTLS.authority
+	}
+
+	gatewayInfraReconciler, err := setupGatewayInfraReconciler(mgr, cfg, &deps)
 	if err != nil {
 		return err
 	}
 
-	if err := announceDisabledPlanes(mgr, logger, cfg.ControllerName, gatewayInfraReconciler == nil); err != nil {
-		return err
+	if gatewayInfraReconciler == nil {
+		logger.Info("per-Gateway data planes disabled; Gateways requesting one are refused")
+
+		// A plane rendered BEFORE the feature was disabled cannot be torn
+		// down any more and keeps serving its last-pushed routes — the
+		// operator must hear about each one (see addLeftoverPlaneWarning).
+		if err := addLeftoverPlaneWarning(mgr, cfg.ControllerName); err != nil {
+			return err
+		}
 	}
 
 	// Create shared route syncer for unified HTTP and GRPC route synchronization
@@ -558,6 +561,26 @@ func Run(ctx context.Context, cfg *Config) error {
 	}
 
 	return nil
+}
+
+// applyLeaderElection turns leader election on when the config asks for it.
+// LeaderElectionReleaseOnCancel stays off: client-go runs that release
+// before it reports a lost lease, so a leader cut off from the API server
+// would learn of the loss only after its lease had expired for everyone
+// else, and keep reconciling meanwhile.
+func applyLeaderElection(options *ctrl.Options, cfg *Config, logger logr.Logger) {
+	if !cfg.LeaderElect {
+		return
+	}
+
+	options.LeaderElection = true
+	options.LeaderElectionID = cfg.LeaderElectName
+	options.LeaderElectionNamespace = cfg.LeaderElectNS
+
+	logger.Info("leader election enabled",
+		"id", cfg.LeaderElectName,
+		"namespace", cfg.LeaderElectNS,
+	)
 }
 
 // newHostnameOwnershipPolicy compiles the hostname-ownership policy. A
@@ -712,16 +735,20 @@ func initProxySyncer(
 	)
 }
 
-// sanitiseProxyEndpoints trims whitespace from every endpoint and drops
-// empty entries. Callers pass the result through a `len(...) == 0` check
-// to reject malformed `--proxy-endpoints=` / `--proxy-endpoints=,` shapes
-// that would otherwise survive a raw len() guard.
+// sanitiseProxyEndpoints splits every entry on commas, trims whitespace and
+// drops empty pieces. The comma split is what makes CF_PROXY_ENDPOINTS=a,b
+// work: an environment variable has no list syntax, and viper's
+// GetStringSlice hands it over as one element. Callers pass the result
+// through a `len(...) == 0` check to reject malformed `--proxy-endpoints=` /
+// `--proxy-endpoints=,` shapes that would otherwise survive a raw len() guard.
 func sanitiseProxyEndpoints(endpoints []string) []string {
 	out := make([]string, 0, len(endpoints))
 
-	for _, ep := range endpoints {
-		if trimmed := strings.TrimSpace(ep); trimmed != "" {
-			out = append(out, trimmed)
+	for _, entry := range endpoints {
+		for ep := range strings.SplitSeq(entry, ",") {
+			if trimmed := strings.TrimSpace(ep); trimmed != "" {
+				out = append(out, trimmed)
+			}
 		}
 	}
 
@@ -756,6 +783,135 @@ func qualifyProxyEndpoints(endpoints []string, clusterDomain string) []string {
 	return out
 }
 
+type infraDeps struct {
+	client           client.Client
+	scheme           *runtime.Scheme
+	recorder         events.EventRecorder
+	resolver         *config.Resolver
+	namespace        string
+	cloudflareRanges []netip.Prefix
+	configAuthority  *configtls.Authority
+}
+
+// newInfraDeps builds the config resolver and the part of the infra
+// reconciler's dependencies that comes from the controller's flags. It is
+// kept out of Run so a test can check that the per-Gateway egress flags reach
+// both.
+func newInfraDeps(
+	cfg *Config,
+	logger logr.Logger,
+	kube client.Client,
+	namespace string,
+	metricsCollector cfmetrics.Collector,
+) infraDeps {
+	cloudflareRanges, egressProblem := perGatewayEgressSetup(logger, cfg.RenderNetworkPolicy, cfg.CloudflareIPRanges)
+
+	resolverOpts := []config.ResolverOption{config.WithPerGatewayEgressProblem(egressProblem)}
+	if cfg.Tracing {
+		resolverOpts = append(resolverOpts, config.WithCloudflareTracing())
+	}
+
+	return infraDeps{
+		client:           kube,
+		resolver:         config.NewResolver(kube, namespace, metricsCollector, resolverOpts...),
+		namespace:        namespace,
+		cloudflareRanges: cloudflareRanges,
+	}
+}
+
+// newGatewayInfraReconciler is kept out of Run so a test can check the
+// reconciler's wiring without a manager.
+func newGatewayInfraReconciler(cfg *Config, deps *infraDeps) (*GatewayInfraReconciler, error) {
+	controllerPodSelector, err := parseLabelSelector(cfg.ControllerPodSelector)
+	if err != nil {
+		return nil, errors.Wrap(err, "invalid --controller-pod-selector")
+	}
+
+	monitoringSelector, err := parseLabelSelector(cfg.MonitoringNamespaceSelector)
+	if err != nil {
+		return nil, errors.Wrap(err, "invalid --monitoring-namespace-selector")
+	}
+
+	reconciler := &GatewayInfraReconciler{
+		Client:         deps.client,
+		Scheme:         deps.scheme,
+		ControllerName: cfg.ControllerName,
+		ConfigResolver: deps.resolver,
+		Recorder:       deps.recorder,
+		RenderDefaults: render.Defaults{
+			ProxyImage:         cfg.ProxyImage,
+			TunnelProtocol:     cfg.TunnelProtocol,
+			WSIdleTimeout:      cfg.WSIdleTimeout,
+			LogLevel:           cfg.ProxyLogLevel,
+			MirrorMaxInFlight:  cfg.MirrorMaxInFlight,
+			ConfigAPIPort:      cfg.ProxyConfigAPIPort,
+			AllowXOriginalHost: cfg.ProxyAllowXOriginalHost,
+			TokenFromFile:      cfg.ProxyTokenFromFile,
+		},
+		ControllerNamespace:         deps.namespace,
+		MonitoringNamespaceSelector: monitoringSelector,
+		ControllerPodSelector:       controllerPodSelector,
+		RenderNetworkPolicy:         cfg.RenderNetworkPolicy,
+		CloudflareIPRanges:          deps.cloudflareRanges,
+		ClusterDomain:               cfg.ClusterDomain,
+		ConfigAuthority:             deps.configAuthority,
+	}
+
+	if cfg.SharedProxyEgressRestricted {
+		reconciler.EgressAdvisory = &EgressAdvisory{}
+	}
+
+	return reconciler, nil
+}
+
+// perGatewayEgressSetup turns --cloudflare-ip-ranges into the ranges the
+// restricted egress policy is rendered with and the reason, if any, this
+// controller cannot render it. It never fails the start: the ranges matter
+// only to a class that sets restrictPerGatewayEgress, so an unusable list is
+// logged once and refuses those classes alone.
+func perGatewayEgressSetup(logger logr.Logger, renderNetworkPolicy bool, entries []string) ([]netip.Prefix, string) {
+	ranges, err := parseCloudflareIPRanges(entries)
+	if err != nil {
+		logger.Error(err, "--cloudflare-ip-ranges is unusable; GatewayClasses that set restrictPerGatewayEgress "+
+			"have their dedicated data planes refused until it is fixed")
+	}
+
+	return ranges, perGatewayEgressProblem(renderNetworkPolicy, ranges, err != nil)
+}
+
+// parseCloudflareIPRanges parses the --cloudflare-ip-ranges CIDRs, clearing
+// host bits. An entry that is not a CIDR makes the whole list unusable:
+// dropping it would cut the planes off from part of the edge.
+func parseCloudflareIPRanges(ranges []string) ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+
+	for _, entry := range ranges {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(entry))
+		if err != nil {
+			return nil, errors.Wrapf(err, "parsing Cloudflare IP range %q", entry)
+		}
+
+		prefixes = append(prefixes, prefix.Masked())
+	}
+
+	return prefixes, nil
+}
+
+// perGatewayEgressProblem says why a class asking for restricted per-Gateway
+// egress cannot be served by this controller, or returns "" when it can.
+func perGatewayEgressProblem(renderNetworkPolicy bool, ranges []netip.Prefix, rangesUnparsable bool) string {
+	switch {
+	case !renderNetworkPolicy:
+		return "the controller runs with --render-network-policy=false"
+	case rangesUnparsable:
+		return "the controller has an unparsable --cloudflare-ip-ranges"
+	case len(ranges) == 0:
+		return "the controller has no --cloudflare-ip-ranges"
+	}
+
+	return ""
+}
+
 // parseLabelSelector parses a kubectl label-selector string into a
 // structured *metav1.LabelSelector. An empty string yields nil — "no selector"
 // is a meaningful value (e.g. the monitoring allowance defaults to none).
@@ -777,71 +933,21 @@ func parseLabelSelector(selectorStr string) (*metav1.LabelSelector, error) {
 // (#479): a dedicated proxy Deployment + config Service (+ optional HPA) per
 // Gateway carrying infrastructure.parametersRef. Status stays with
 // GatewayReconciler. Returns nil (and registers nothing) when the
-// installation disables the feature (MIR-1607): the chart then grants none of
+// installation disables the feature: the chart then grants none of
 // the write RBAC the renders need, and the reconciler's HPA informer would
 // need a list/watch the slimmed-down ClusterRole no longer carries —
 // GatewayReconciler refuses opted-in Gateways with a clear condition instead.
-// announceDisabledPlanes logs that per-Gateway data planes are disabled and
-// arms the leftover-plane warning; it does nothing when they are enabled. Kept
-// out of Run, which is at its cognitive-complexity limit (gocognit).
-func announceDisabledPlanes(mgr ctrl.Manager, logger logr.Logger, controllerName string, disabled bool) error {
-	if !disabled {
-		return nil
+func setupGatewayInfraReconciler(mgr ctrl.Manager, cfg *Config, deps *infraDeps) (*GatewayInfraReconciler, error) {
+	// Built before the disabled check so that its flags are validated either
+	// way: a selector that does not parse would otherwise pass unnoticed until
+	// the day dedicated data planes are switched back on.
+	gatewayInfraReconciler, err := newGatewayInfraReconciler(cfg, deps)
+	if err != nil {
+		return nil, err
 	}
 
-	logger.Info("per-Gateway data planes disabled; Gateways requesting one are refused")
-
-	// A plane rendered BEFORE the feature was disabled cannot be torn
-	// down any more and keeps serving its last-pushed routes — the
-	// operator must hear about each one (see addLeftoverPlaneWarning).
-	return addLeftoverPlaneWarning(mgr, controllerName)
-}
-
-func setupGatewayInfraReconciler(
-	mgr ctrl.Manager,
-	cfg *Config,
-	configResolver *config.Resolver,
-	configTLS *configTLSSetup,
-	defaultNamespace string,
-) (*GatewayInfraReconciler, error) {
 	if cfg.DisablePerGatewayDataPlanes {
 		return nil, nil //nolint:nilnil // nil reconciler IS the disabled outcome, not an error
-	}
-
-	controllerPodSelector, err := parseLabelSelector(cfg.ControllerPodSelector)
-	if err != nil {
-		return nil, errors.Wrap(err, "invalid --controller-pod-selector")
-	}
-
-	monitoringSelector, err := parseLabelSelector(cfg.MonitoringNamespaceSelector)
-	if err != nil {
-		return nil, errors.Wrap(err, "invalid --monitoring-namespace-selector")
-	}
-
-	gatewayInfraReconciler := &GatewayInfraReconciler{
-		Client:         mgr.GetClient(),
-		Scheme:         mgr.GetScheme(),
-		ControllerName: cfg.ControllerName,
-		ConfigResolver: configResolver,
-		Recorder:       mgr.GetEventRecorder("gateway-infra-controller"),
-		RenderDefaults: render.Defaults{
-			ProxyImage:         cfg.ProxyImage,
-			TunnelProtocol:     cfg.TunnelProtocol,
-			WSIdleTimeout:      cfg.WSIdleTimeout,
-			LogLevel:           cfg.ProxyLogLevel,
-			MirrorMaxInFlight:  cfg.MirrorMaxInFlight,
-			ConfigAPIPort:      cfg.ProxyConfigAPIPort,
-			AllowXOriginalHost: cfg.ProxyAllowXOriginalHost,
-		},
-		ControllerNamespace:         defaultNamespace,
-		MonitoringNamespaceSelector: monitoringSelector,
-		ControllerPodSelector:       controllerPodSelector,
-		RenderNetworkPolicy:         cfg.RenderNetworkPolicy,
-		ClusterDomain:               cfg.ClusterDomain,
-	}
-
-	if configTLS != nil {
-		gatewayInfraReconciler.ConfigAuthority = configTLS.authority
 	}
 
 	if err := gatewayInfraReconciler.SetupWithManager(mgr); err != nil {
@@ -849,6 +955,33 @@ func setupGatewayInfraReconciler(
 	}
 
 	return gatewayInfraReconciler, nil
+}
+
+// scopeSecretCache scopes the manager's Secret cache to the configured
+// namespaces; an empty list leaves options untouched. With per-Gateway planes
+// off, the chart grants Secret reads through namespaced Roles instead of a
+// cluster-wide rule, and the informers must match — a cluster-wide Secret
+// watch would be Forbidden at runtime. A cached read outside the list fails
+// closed.
+func scopeSecretCache(options *ctrl.Options, configured []string, logger logr.Logger) {
+	namespaces := secretCacheNamespaces(configured)
+	if namespaces == nil {
+		return
+	}
+
+	options.Cache = cache.Options{
+		ByObject: map[client.Object]cache.ByObject{
+			&corev1.Secret{}: {Namespaces: namespaces},
+		},
+	}
+	// An out-of-scope cached read must be a deterministic NotFound-style
+	// refusal of the reference, isolated to the Gateway/route that made
+	// it — not the cache's plain error, which every consumer would treat
+	// as transient and retry forever (see newSecretScopeClientFunc).
+	options.NewClient = newSecretScopeClientFunc(namespaces)
+
+	logger.Info("secret cache scoped to explicit namespaces",
+		"namespaces", slices.Sorted(maps.Keys(namespaces)))
 }
 
 // secretCacheNamespaces builds the cache.ByObject namespace set for a scoped

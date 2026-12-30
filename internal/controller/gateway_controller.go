@@ -151,6 +151,10 @@ type GatewayReconciler struct {
 	// Shared with the route and ListenerSet reconcilers (issue #332). May be nil.
 	ViewStore *mergeViewStore
 
+	// HostnameOwnership, when set, refuses a listener whose hostname the
+	// policy does not allow in the Gateway's namespace.
+	HostnameOwnership *hostnameownership.Policy
+
 	// PerGatewayPlanesDisabled mirrors --per-gateway-data-planes=false (the
 	// chart's perGatewayDataPlanes.enabled=false): the installation holds no
 	// RBAC for rendering dedicated data planes, the infra reconciler is not
@@ -160,10 +164,6 @@ type GatewayReconciler struct {
 	// silently not rendering the plane would leave a healthy-looking Gateway
 	// whose routes never work.
 	PerGatewayPlanesDisabled bool
-
-	// HostnameOwnership, when set, refuses a listener whose hostname the
-	// policy does not allow in the Gateway's namespace.
-	HostnameOwnership *hostnameownership.Policy
 }
 
 func (r *GatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -2476,13 +2476,9 @@ func (r *GatewayReconciler) validateSecretExists(
 	}, secret)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			// missingSecretMessage surfaces the scope diagnostic (with the
-			// extraSecretNamespaces remedy) when the scoped Secret cache
-			// refused the read, instead of claiming the Secret is absent
-			// (MIR-1676).
 			return metav1.ConditionFalse,
 				string(gatewayv1.ListenerReasonInvalidCertificateRef),
-				missingSecretMessage(err, namespace, string(ref.Name)), nil
+				secretNotFoundMessage(err, fmt.Sprintf("Secret %s/%s not found", namespace, ref.Name)), nil
 		}
 
 		return "", "", "", errors.Wrapf(err, "getting Secret %s/%s", namespace, ref.Name)

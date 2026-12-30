@@ -43,10 +43,8 @@ func gatewayRefusals() []gatewayRefusal {
 		{name: "tunnel policy", err: config.MarkInvalidParameters(errors.New("bad tunnel policy"))},
 		{name: "data-plane quota", err: dataPlaneQuotaError(1, false)},
 		{name: "tunnel claim", err: tunnelRefusalError(tunnelownership.Rejection{TunnelID: "contested"})},
-		// Fork refusals (MIR-1607): a dedicated plane requested while per-Gateway
-		// planes are disabled, and the class lookup that decides it failing.
 		{name: "per-Gateway planes disabled", err: planesDisabledError()},
-		{name: "data-plane decision", err: errors.Wrap(config.MarkInvalidParameters(errors.New("bad class config")), "GatewayClass configuration")},
+		{name: "data-plane decision", err: config.MarkInvalidParameters(errors.New("unresolvable data plane"))},
 		{name: "listeners not valid"},
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 
@@ -78,9 +79,9 @@ type ProxySecretReconciler struct {
 	DeploymentLabelValue string
 
 	// DeploymentName, when set, restricts the roll to the one Deployment of
-	// that name (--proxy-deployment-name; the chart passes its own proxy's).
+	// that name (--proxy-deployment-name; the chart passes its own proxy's when per-Gateway planes are off).
 	// The label selector alone matches EVERY release's proxy sharing the
-	// namespace, and under the namespace-scoped RBAC (MIR-1607) patching a
+	// namespace, and under the namespace-scoped RBAC patching a
 	// foreign release's is Forbidden — identifying our own target by name
 	// means foreign Deployments are never touched at all, and every patch
 	// failure on the one that IS ours (including Forbidden, e.g. an admission
@@ -162,10 +163,43 @@ func (r *ProxySecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, errors.Wrap(err, "list proxy Deployments")
 	}
 
-	patched := 0
+	patched, foundTarget, err := r.rollDeployments(ctx, logger, deployments.Items, revision)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
-	for idx := range deployments.Items {
-		dep := &deployments.Items[idx]
+	if r.DeploymentName != "" && !foundTarget {
+		logger.Warn("no proxy Deployment matches --proxy-deployment-name; the rotated tunnel token will not reach the proxy",
+			"deployment", secret.Namespace+"/"+r.DeploymentName,
+			"label", r.DeploymentLabelKey+"="+r.DeploymentLabelValue)
+	}
+
+	logger.Info("proxy tunnel-token Secret reconciled",
+		"secret", req.String(),
+		"revision", revision,
+		"deployments_patched", patched,
+	)
+
+	return ctrl.Result{}, nil
+}
+
+// rollDeployments records revision on each of this release's proxy
+// Deployments among items and reports how many it patched and whether the
+// --proxy-deployment-name target (any Deployment, when unset) was among them.
+// A failed patch does not stop the others: the error joins every failure.
+func (r *ProxySecretReconciler) rollDeployments(
+	ctx context.Context,
+	logger *slog.Logger,
+	items []appsv1.Deployment,
+	revision string,
+) (int, bool, error) {
+	patched := 0
+	foundTarget := false
+
+	var failures []error
+
+	for idx := range items {
+		dep := &items[idx]
 		if controlledByGateway(dep) {
 			continue
 		}
@@ -173,7 +207,7 @@ func (r *ProxySecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// Another release's proxy in the same namespace matches the generic
 		// label too; when our own target is named, foreign Deployments are
 		// not ours to roll — their release's controller does that — and under
-		// the namespace-scoped RBAC (MIR-1607) patching them is Forbidden
+		// the namespace-scoped RBAC patching them is Forbidden
 		// anyway. Skipping BY NAME (not by swallowing Forbidden) keeps every
 		// patch failure on our own Deployment — an admission denial or a
 		// temporarily lost permission included — propagating for retry.
@@ -184,20 +218,21 @@ func (r *ProxySecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			continue
 		}
 
+		foundTarget = true
+
+		// One Deployment's failure must not keep the rotated token from the
+		// others: attempt every one and return the failures joined, so the
+		// reconcile still retries.
 		if err := r.patchRevision(ctx, dep, revision); err != nil {
-			return ctrl.Result{}, errors.Wrapf(err, "patch Deployment %s/%s", dep.Namespace, dep.Name)
+			failures = append(failures, errors.Wrapf(err, "patch Deployment %s/%s", dep.Namespace, dep.Name))
+
+			continue
 		}
 
 		patched++
 	}
 
-	logger.Info("proxy tunnel-token Secret reconciled",
-		"secret", req.String(),
-		"revision", revision,
-		"deployments_patched", patched,
-	)
-
-	return ctrl.Result{}, nil
+	return patched, foundTarget, errors.Join(failures...)
 }
 
 // patchRevision records revision on the Deployment metadata and, when

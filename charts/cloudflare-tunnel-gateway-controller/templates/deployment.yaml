@@ -7,6 +7,17 @@ metadata:
     {{- include "cf-tunnel-gw-ctrl.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  # Never a surge pod: without leader election nothing else keeps two
+  # controllers apart, and the upgrade that turns it on starts a pod that
+  # takes the free lease while the old one, started without it, still runs.
+  # Recreate would wait for the old pod, but server-side apply cannot switch
+  # a live Deployment to Recreate: it keeps the rollingUpdate block the API
+  # server defaulted.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       {{- include "cf-tunnel-gw-ctrl.selectorLabels" . | nindent 6 }}
@@ -89,10 +100,20 @@ spec:
             {{- end }}
             {{- if .Values.proxy.tunnelTokenSecretRef.name }}
             - "--proxy-token-secret={{ (include "cf-tunnel-gw-ctrl.namespace" .) }}/{{ .Values.proxy.tunnelTokenSecretRef.name }}"
+            {{- if not (eq (include "cf-tunnel-gw-ctrl.perGatewayPlanesEnabled" .) "true") }}
             # Name the one Deployment the rotation roll targets: the generic
             # component=proxy label also matches any OTHER release's proxy in
-            # this namespace, which is that release's to roll, not ours.
+            # this namespace, which is that release's to roll, not ours. Only
+            # passed with the planes off, where the release-namespace Role
+            # that lets the controller patch the proxy is scoped to this
+            # name; the default keeps the flag off so an older controller
+            # image still starts.
             - "--proxy-deployment-name={{ include "cf-tunnel-gw-ctrl.proxyFullname" . }}"
+            {{- end }}
+            {{- end }}
+            {{- if .Values.proxy.tunnelTokenFromFile }}
+            # Per-Gateway data planes follow the shared proxy's token delivery.
+            - "--proxy-token-from-file=true"
             {{- end }}
             {{- if not (eq (include "cf-tunnel-gw-ctrl.perGatewayPlanesEnabled" .) "true") }}
             # Per-Gateway data planes off: the infra reconciler is skipped,
@@ -155,9 +176,19 @@ spec:
             # so disabling it is the real escape hatch on strict CNIs that block
             # node-sourced kubelet probes.
             - "--render-network-policy={{ $proxyNetworkPolicy.enabled | default false }}"
+            # The shared proxy's egress is restricted only when its policy
+            # renders at all.
+            - "--shared-proxy-egress-restricted={{ and $proxyNetworkPolicy.enabled $proxyNetworkPolicy.egressRestricted | default false }}"
+            {{- $cfRanges := (.Values.networkPolicy | default dict).cloudflareIpRanges | default dict }}
+            {{- $cfList := concat ($cfRanges.ipv4 | default list) ($cfRanges.ipv6 | default list) }}
+            {{- if $cfList }}
+            # Edge peers of the restricted egress policy per-Gateway planes get
+            # when their GatewayClassConfig sets restrictPerGatewayEgress.
+            - "--cloudflare-ip-ranges={{ join "," $cfList }}"
+            {{- end }}
             {{- if .Values.leaderElection.enabled }}
             - "--leader-elect=true"
-            - "--leader-election-name={{ .Values.leaderElection.leaseName }}"
+            - "--leader-election-name={{ .Values.leaderElection.leaseName | default (printf "%s-leader" (include "cf-tunnel-gw-ctrl.fullname" .)) }}"
             {{- if .Values.leaderElection.namespace }}
             - "--leader-election-namespace={{ .Values.leaderElection.namespace }}"
             {{- else }}

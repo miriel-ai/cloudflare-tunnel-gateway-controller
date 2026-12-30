@@ -15,15 +15,17 @@ gatewayClassConfig:
   # parametersRef and reports Accepted=False.
   name: ""
 
-  # -- Reference to Secret containing Cloudflare API credentials
+  # -- Run without Cloudflare API credentials (no-API mode). The GatewayClassConfig
+  # is rendered without a credentials reference, the controller makes no
+  # Cloudflare API calls, and the tunnel's dashboard-only ingress document goes
+  # unmanaged; routing is unaffected. `cloudflareCredentialsSecretRef` and
+  # `accountId` must then stay empty. See the GatewayClassConfig docs for the
+  # effect on per-Gateway data planes.
+  noAPIMode: false
+
+  # -- Reference to Secret containing Cloudflare API credentials (required unless `noAPIMode` is true)
   # The Secret must hold a valid Cloudflare API token under the key named by `key`, which defaults to "api-token".
   # Optionally, it can contain an "account-id" key; if not present, account ID is auto-detected.
-  # Optional: leave `name` empty for no-API mode — the shared data plane makes
-  # no Cloudflare API calls and its tunnel's dashboard-only ingress document
-  # goes unmanaged; routing is unaffected (the in-process proxy serves every
-  # request). Per-Gateway dedicated data planes then need their own
-  # GatewayConfig credentials override (which is stored and used like any
-  # credential), or are refused.
   cloudflareCredentialsSecretRef:
     # -- Name of the Secret containing API credentials
     name: ""
@@ -47,6 +49,18 @@ gatewayClassConfig:
   # confirm is refused either way. Turn this on only where every party on a
   # shared tunnel is trusted to see the others' routes.
   allowSharedTunnels: false
+  # -- Restrict the egress of every dedicated (per-Gateway) data plane of the
+  # class to the set proxy.networkPolicy.egressRestricted gives the shared
+  # proxy: DNS on 53, networkPolicy.cloudflareIpRanges on TCP 443 and TCP/UDP
+  # 7844, and TCP to pods in any namespace. Backends and authorization services
+  # outside the cluster stop being reachable from those planes. With
+  # proxy.networkPolicy.enabled off, or cloudflareIpRanges empty or holding an
+  # entry that is not a CIDR, the class's dedicated-plane Gateways are refused
+  # with Accepted=False/InvalidParameters. With perGatewayDataPlanes.enabled
+  # off there is no dedicated plane to restrict, and the chart refuses the
+  # pair. See
+  # https://cf.k8s.lex.la/latest/reference/security/#proxy-egress-requirements.
+  restrictPerGatewayEgress: false
   # -- (int) Cap on how many Gateways in one namespace may each have a dedicated
   # data plane. Every opted-in Gateway renders a proxy Deployment, a Service, a
   # NetworkPolicy and an optional HPA into its namespace, and registers a
@@ -64,11 +78,16 @@ gatewayClassConfig:
     # spec.infrastructure.parametersRef is configured from, looked up in the
     # Gateway's own namespace. A namespace without it gets its Gateways refused
     # with Accepted=False/InvalidParameters. Empty keeps the shared data plane
-    # as the default.
+    # as the default. This is not the top-level `perGatewayDataPlanes` block
+    # below, which only decides what RBAC the controller gets; naming a
+    # GatewayConfig here while that block has `enabled: false` fails the
+    # render, since every Gateway of the class would be refused.
     defaultGatewayConfigName: ""
 
 # -- Per-Gateway dedicated data planes (issue #479): the installation-level
-# switch for the feature and the RBAC that exists only for it.
+# switch for the feature and the RBAC that exists only for it. Which Gateways
+# get a dedicated plane by default is a different value,
+# `gatewayClassConfig.perGatewayDataPlanes.defaultGatewayConfigName`.
 perGatewayDataPlanes:
   # -- Serve per-Gateway dedicated data planes. This is what grants the
   # controller cluster-wide create/update/delete on Deployments, Services,
@@ -80,21 +99,28 @@ perGatewayDataPlanes:
   # to match, and a Gateway requesting a dedicated plane is refused with
   # Accepted=False/PerGatewayDataPlanesDisabled instead of silently never
   # working. Tear existing dedicated planes down BEFORE disabling (delete the
-  # opted-in Gateways, or remove their parametersRef while the feature is
-  # still on): with the write RBAC withdrawn the controller cannot remove a
-  # leftover plane, which keeps serving its last-pushed routes — the
-  # controller logs an Error for each one it finds at startup.
+  # opted-in Gateways, or, while the feature is still on, remove both their
+  # parametersRef and the class default
+  # gatewayClassConfig.perGatewayDataPlanes.defaultGatewayConfigName, then
+  # confirm their Deployments are gone): with the write RBAC withdrawn the
+  # controller cannot remove a leftover plane, which keeps serving its
+  # last-pushed routes — the controller logs an Error for each one it finds at
+  # startup. Setting false passes the controller flags this release added, so
+  # a controller image pinned through `image.*` must be from this release or
+  # later (an older one exits on the unknown flag).
   enabled: true
-  # -- (list) Namespaces, beyond the chart namespace (`namespaceOverride`, else
-  # the release namespace), the controller may read Secrets in when `enabled`
-  # is false: Cloudflare credentials Secrets kept outside the chart namespace,
-  # Gateway listener/backend-TLS
-  # certificateRefs, and BackendTLSPolicy CA Secrets. Each gets a read-only
-  # Role + RoleBinding, and the controller's Secret cache is restricted to
-  # this list plus the chart namespace (a Secret read outside it fails
-  # closed). Ignored when `enabled` is true — Secret access is cluster-wide
-  # then. The namespace of `gatewayClassConfig.cloudflareCredentialsSecretRef`
-  # is included automatically.
+  # -- (list) Namespaces, beyond the chart namespace (`namespaceOverride`,
+  # else the release namespace), the controller may read Secrets in when
+  # `enabled` is false: Cloudflare credentials Secrets kept outside the
+  # chart namespace, Gateway listener `certificateRefs` and the Gateway
+  # backend client certificate (`spec.tls.backend.clientCertificateRef`).
+  # Each listed namespace gets a read-only Role + RoleBinding, so it must
+  # already exist or the install or upgrade fails. The controller's Secret
+  # cache is restricted to this list plus the chart namespace (a Secret read
+  # outside it fails closed). Ignored when `enabled` is true — Secret
+  # access is cluster-wide then. The namespace of
+  # `gatewayClassConfig.cloudflareCredentialsSecretRef` is included
+  # automatically.
   extraSecretNamespaces: []
 
 # -- Controller configuration
@@ -120,6 +146,8 @@ controller:
     enabled: false
     # -- OTLP/gRPC collector endpoint. A bare host:port uses plaintext
     # gRPC; prefix with http:// or https:// to choose plaintext vs TLS.
+    # unix:///path, unix-abstract:///name, dns:///host:port and
+    # passthrough:///host:port are also accepted, all plaintext.
     # Empty defers to the standard OTEL_EXPORTER_OTLP_ENDPOINT /
     # OTEL_EXPORTER_OTLP_TRACES_ENDPOINT environment variables.
     # Under networkPolicy.enabled, an endpoint naming an in-cluster Service
@@ -132,13 +160,17 @@ controller:
 
 # -- Leader election configuration for high availability
 leaderElection:
-  # -- Enable leader election (required for running multiple replicas)
-  enabled: false
+  # -- Enable leader election. Required for more than one replica. The
+  # leader exits when it cannot renew the lease, for instance while the API
+  # server is unreachable for longer than the renew deadline, and is
+  # restarted
+  enabled: true
   # -- Namespace for leader election lease (defaults to the chart namespace:
   # `namespaceOverride`, else the release namespace)
   namespace: ""
-  # -- Name of the leader election lease
-  leaseName: "cloudflare-tunnel-gateway-controller-leader"
+  # -- Name of the leader election lease. Empty uses `<fullname>-leader`,
+  # unique per release
+  leaseName: ""
 
 # -- Container image configuration
 image:
@@ -276,7 +308,8 @@ dnsPolicy: ""
 #       value: "2"
 dnsConfig: {}
 
-# -- Number of controller replicas
+# -- Number of controller replicas. More than one needs
+# leaderElection.enabled: without it every replica reconciles at once
 replicaCount: 1
 
 # -- PodDisruptionBudget for the controller pods. The proxy has its own
@@ -364,10 +397,13 @@ networkPolicy:
   # in the security reference under Egress Requirements.
   kubernetesApiIpBlocks: []
   # -- Cloudflare IP ranges for egress NetworkPolicy. Shared with the proxy
-  # policy's edge-egress rule.
+  # policy's edge-egress rule, and passed to the controller (flag
+  # `--cloudflare-ip-ranges`) for the per-Gateway data planes of a class with
+  # gatewayClassConfig.restrictPerGatewayEgress.
   # Source: https://www.cloudflare.com/ips/
-  # Last updated: 2025-11-25
-  # To update: curl https://www.cloudflare.com/ips-v4 && curl https://www.cloudflare.com/ips-v6
+  # Last updated: 2026-12-20
+  # To update: refresh the copies in hack/cloudflare-ips (see its README),
+  # then match these lists to them; a test fails while the two differ.
   #
   # Emptying both lists is refused whenever networkPolicy.enabled is on, or
   # proxy.networkPolicy.egressRestricted is on together with
@@ -377,7 +413,10 @@ networkPolicy:
   # it carries. To drop the restriction, turn off networkPolicy.enabled for the
   # controller policy and proxy.networkPolicy.egressRestricted for the proxy
   # policy. Each clears only its own policy's guard, so a deployment running
-  # both needs both.
+  # both needs both. Per-Gateway planes are guarded by the controller instead:
+  # with both lists empty, or an entry that is not a CIDR, it refuses the
+  # dedicated-plane Gateways of a class with restrictPerGatewayEgress, and
+  # starts either way.
   cloudflareIpRanges:
     ipv4:
       - 173.245.48.0/20
@@ -396,6 +435,7 @@ networkPolicy:
       - 172.64.0.0/13
       - 131.0.72.0/22
     ipv6:
+      - 2400:cb00::/32
       - 2606:4700::/32
       - 2803:f800::/32
       - 2405:b500::/32
@@ -544,6 +584,22 @@ proxy:
     name: ""
     # -- Key in the Secret containing the tunnel token
     key: "tunnel-token"
+  # -- Deliver the tunnel token to the shared proxy and to every per-Gateway
+  # data plane as a mounted Secret file named by `TUNNEL_TOKEN_FILE`, instead
+  # of a `TUNNEL_TOKEN` environment variable. An env token stays readable in
+  # `/proc/<pid>/environ` for the pod's whole life and in anything that
+  # captures the process environment; a mounted file keeps it out of both (the
+  # file stays mounted, and the token still sits in the proxy's memory). Needs
+  # a proxy image that supports `TUNNEL_TOKEN_FILE`: an older image, such as
+  # one pinned through `proxy.image.*` or a `GatewayConfig.spec.image`, sees no
+  # token and starts in standalone mode, Ready but without a tunnel. It also
+  # passes `--proxy-token-from-file` to the controller, so a controller image
+  # pinned through `image.*` must know that flag too (an older one exits on
+  # it). Turning it on rolls the shared proxy and every dedicated plane once.
+  # The config-API bearer token moves with it: a mounted file named by
+  # `PROXY_AUTH_TOKEN_FILE` instead of a `PROXY_AUTH_TOKEN` env var (MIR-1692),
+  # which the proxy image must support too.
+  tunnelTokenFromFile: false
   # -- WebSocket knobs, one per phase. dialTimeout caps the TCP/TLS
   # connect to the backend and handshakeTimeout the wait for its 101
   # Switching Protocols response (and any stall in a refusal body when
@@ -634,6 +690,8 @@ proxy:
     # -- OTLP/gRPC collector endpoint. A bare host:port (e.g.
     # "otel-collector.observability:4317") uses plaintext gRPC; prefix
     # with http:// or https:// to choose plaintext vs TLS explicitly.
+    # unix:///path, unix-abstract:///name, dns:///host:port and
+    # passthrough:///host:port are also accepted, all plaintext.
     # Empty defers to the standard OTEL_EXPORTER_OTLP_ENDPOINT /
     # OTEL_EXPORTER_OTLP_TRACES_ENDPOINT environment variables.
     endpoint: ""
@@ -699,9 +757,19 @@ proxy:
     # -- Render the proxy NetworkPolicy (ingress-only; locks the config-API
     # port to the controller pod by default)
     enabled: true
-    # -- Also restrict EGRESS to DNS + the Cloudflare edge + cluster services.
+    # -- Also restrict EGRESS to DNS on 53, the cloudflareIpRanges on TCP 443
+    # and TCP/UDP 7844 (both tunnel transports and the Tunnel API), and TCP to
+    # pods in any namespace. Backends, authorization services and trace
+    # collectors outside the cluster are not admitted unless they sit in those
+    # ranges on those ports or listen on 53; see
+    # https://cf.k8s.lex.la/latest/reference/security/#proxy-egress-requirements.
     # Off by default: the static Cloudflare CIDR list can drift and break the
-    # tunnel. Enable only if you keep cloudflareIpRanges current.
+    # tunnel. Enable only if you keep cloudflareIpRanges current. Covers the
+    # shared proxy only; per-Gateway data planes take the same restriction from
+    # gatewayClassConfig.restrictPerGatewayEgress, or from the
+    # restrictPerGatewayEgress field of a GatewayClassConfig created outside the chart.
+    # While this is on, a class whose dedicated planes stay open gets an
+    # advisory Warning Event once per controller start.
     egressRestricted: false
     # -- Ingress source configuration
     ingress:

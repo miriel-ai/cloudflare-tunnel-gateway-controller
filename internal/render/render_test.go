@@ -47,7 +47,7 @@ func TestProxyNetworkPolicy_LocksConfigAPI(t *testing.T) {
 
 	gateway := testInput("edge").Gateway
 
-	netpol := render.ProxyNetworkPolicy(render.NetworkPolicyInput{
+	netpol := render.ProxyNetworkPolicy(&render.NetworkPolicyInput{
 		Gateway:             gateway,
 		ControllerNamespace: "cf-system",
 	})
@@ -78,7 +78,7 @@ func TestProxyNetworkPolicy_AdmitsMonitoring(t *testing.T) {
 
 	monitoring := &metav1.LabelSelector{MatchLabels: map[string]string{"team": "observability"}}
 
-	netpol := render.ProxyNetworkPolicy(render.NetworkPolicyInput{
+	netpol := render.ProxyNetworkPolicy(&render.NetworkPolicyInput{
 		Gateway:                     testInput("edge").Gateway,
 		ControllerNamespace:         "cf-system",
 		MonitoringNamespaceSelector: monitoring,
@@ -100,7 +100,7 @@ func TestProxyNetworkPolicy_AdmitsMonitoring(t *testing.T) {
 func TestProxyNetworkPolicy_AdmitsTheControllerPodNotItsNamespace(t *testing.T) {
 	t.Parallel()
 
-	netpol := render.ProxyNetworkPolicy(render.NetworkPolicyInput{
+	netpol := render.ProxyNetworkPolicy(&render.NetworkPolicyInput{
 		Gateway:               testInput("edge").Gateway,
 		ControllerNamespace:   "cf-system",
 		ControllerPodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "controller"}},
@@ -121,7 +121,7 @@ func TestProxyNetworkPolicy_AdmitsTheControllerPodNotItsNamespace(t *testing.T) 
 func TestProxyNetworkPolicy_NilPodSelectorAdmitsTheNamespace(t *testing.T) {
 	t.Parallel()
 
-	netpol := render.ProxyNetworkPolicy(render.NetworkPolicyInput{
+	netpol := render.ProxyNetworkPolicy(&render.NetworkPolicyInput{
 		Gateway:             testInput("edge").Gateway,
 		ControllerNamespace: "cf-system",
 	})
@@ -150,51 +150,24 @@ func TestProxyDeployment_CoreShape(t *testing.T) {
 	container := deployment.Spec.Template.Spec.Containers[0]
 	assert.Equal(t, "ghcr.io/lexfrei/cloudflare-tunnel-gateway-controller-proxy:v9.9.9", container.Image)
 
-	// The connector token is delivered as a mounted Secret file, never a
-	// secretKeyRef env: an env token is readable via /proc/<pid>/environ and
-	// routinely captured by crash dumps and debug tooling (MIR-1607).
-	var tokenEnv, legacyEnv *corev1.EnvVar
+	var tokenEnv *corev1.EnvVar
 
 	for i := range container.Env {
-		switch container.Env[i].Name {
-		case "TUNNEL_TOKEN_FILE":
+		if container.Env[i].Name == "TUNNEL_TOKEN" {
 			tokenEnv = &container.Env[i]
-		case "TUNNEL_TOKEN":
-			legacyEnv = &container.Env[i]
 		}
 	}
 
-	require.NotNil(t, tokenEnv, "TUNNEL_TOKEN_FILE env must be present")
-	assert.Equal(t, "/etc/cf-proxy/tunnel-token/tunnel-token", tokenEnv.Value)
-	assert.Nil(t, legacyEnv, "the token must not be wired through the TUNNEL_TOKEN env")
+	require.NotNil(t, tokenEnv, "TUNNEL_TOKEN env must be present")
+	require.NotNil(t, tokenEnv.ValueFrom)
+	require.NotNil(t, tokenEnv.ValueFrom.SecretKeyRef)
+	assert.Equal(t, "edge-token", tokenEnv.ValueFrom.SecretKeyRef.Name)
+	assert.Equal(t, "tunnel-token", tokenEnv.ValueFrom.SecretKeyRef.Key)
 
-	var tokenMount *corev1.VolumeMount
-
-	for i := range container.VolumeMounts {
-		if container.VolumeMounts[i].Name == "tunnel-token" {
-			tokenMount = &container.VolumeMounts[i]
-		}
-	}
-
-	require.NotNil(t, tokenMount, "the tunnel-token Secret volume must be mounted")
-	assert.Equal(t, "/etc/cf-proxy/tunnel-token", tokenMount.MountPath)
-	assert.True(t, tokenMount.ReadOnly)
-
-	var tokenVolume *corev1.Volume
-
-	for i := range deployment.Spec.Template.Spec.Volumes {
-		if deployment.Spec.Template.Spec.Volumes[i].Name == "tunnel-token" {
-			tokenVolume = &deployment.Spec.Template.Spec.Volumes[i]
-		}
-	}
-
-	require.NotNil(t, tokenVolume, "the tunnel-token Secret volume must be rendered")
-	require.NotNil(t, tokenVolume.Secret)
-	assert.Equal(t, "edge-token", tokenVolume.Secret.SecretName)
-	require.Len(t, tokenVolume.Secret.Items, 1,
-		"only the token key is projected, so unrelated keys in the Secret never land on disk")
-	assert.Equal(t, "tunnel-token", tokenVolume.Secret.Items[0].Key)
-	assert.Equal(t, "tunnel-token", tokenVolume.Secret.Items[0].Path)
+	// The default renders no token volume, exactly as before the opt-in
+	// existed: nothing else needs a volume without config API TLS.
+	assert.Empty(t, deployment.Spec.Template.Spec.Volumes)
+	assert.Empty(t, container.VolumeMounts)
 
 	require.NotNil(t, deployment.Spec.Template.Spec.TerminationGracePeriodSeconds)
 	assert.Equal(t, int64(45), *deployment.Spec.Template.Spec.TerminationGracePeriodSeconds,
@@ -218,6 +191,93 @@ func TestProxyDeployment_CoreShape(t *testing.T) {
 	assert.Equal(t, "edge", deployment.Spec.Selector.MatchLabels["cf.k8s.lex.la/gateway"])
 	assert.Equal(t, deployment.Spec.Selector.MatchLabels, filterKeys(
 		deployment.Spec.Template.Labels, deployment.Spec.Selector.MatchLabels))
+}
+
+// TestProxyDeployment_TokenDelivery pins both settings of Defaults.TokenFromFile.
+// Off (the default) the connector token is a TUNNEL_TOKEN secretKeyRef env, the
+// config-API bearer token a PROXY_AUTH_TOKEN one, and no token volume exists,
+// so the pod template stays what older proxy images expect. On, both tokens
+// are mounted Secret files named by TUNNEL_TOKEN_FILE and
+// PROXY_AUTH_TOKEN_FILE (MIR-1692) and never an env: an env token is readable
+// via /proc/<pid>/environ and routinely captured by crash dumps and debug
+// tooling.
+func TestProxyDeployment_TokenDelivery(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		tokenFromFile bool
+	}{
+		{name: "default is the env var", tokenFromFile: false},
+		{name: "opt-in is the mounted file", tokenFromFile: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			input := testInput("edge")
+			input.Defaults.TokenFromFile = tt.tokenFromFile
+
+			deployment := render.ProxyDeployment(input)
+			container := deployment.Spec.Template.Spec.Containers[0]
+
+			envNames := map[string]corev1.EnvVar{}
+			for _, env := range container.Env {
+				envNames[env.Name] = env
+			}
+
+			if !tt.tokenFromFile {
+				env, ok := envNames["TUNNEL_TOKEN"]
+				require.True(t, ok, "TUNNEL_TOKEN env must be present")
+				require.NotNil(t, env.ValueFrom)
+				require.NotNil(t, env.ValueFrom.SecretKeyRef)
+				assert.Equal(t, "edge-token", env.ValueFrom.SecretKeyRef.Name)
+				assert.Equal(t, "tunnel-token", env.ValueFrom.SecretKeyRef.Key)
+				assert.NotContains(t, envNames, "TUNNEL_TOKEN_FILE")
+				auth, ok := envNames["PROXY_AUTH_TOKEN"]
+				require.True(t, ok, "PROXY_AUTH_TOKEN env must be present")
+				require.NotNil(t, auth.ValueFrom)
+				require.NotNil(t, auth.ValueFrom.SecretKeyRef)
+				assert.Equal(t, "cf-proxy-edge-auth", auth.ValueFrom.SecretKeyRef.Name)
+				assert.NotContains(t, envNames, "PROXY_AUTH_TOKEN_FILE")
+				assert.Empty(t, deployment.Spec.Template.Spec.Volumes)
+				assert.Empty(t, container.VolumeMounts)
+
+				return
+			}
+
+			assert.NotContains(t, envNames, "TUNNEL_TOKEN", "the token must not be wired through the env")
+			assert.Equal(t, "/etc/cf-proxy/tunnel-token/tunnel-token", envNames["TUNNEL_TOKEN_FILE"].Value)
+			assert.NotContains(t, envNames, "PROXY_AUTH_TOKEN", "the auth token must not be wired through the env")
+			assert.Equal(t, "/etc/cf-proxy/auth-token/auth-token", envNames["PROXY_AUTH_TOKEN_FILE"].Value)
+
+			require.Len(t, container.VolumeMounts, 2)
+			assert.Equal(t, "tunnel-token", container.VolumeMounts[0].Name)
+			assert.Equal(t, "/etc/cf-proxy/tunnel-token", container.VolumeMounts[0].MountPath)
+			assert.True(t, container.VolumeMounts[0].ReadOnly)
+			assert.Equal(t, "auth-token", container.VolumeMounts[1].Name)
+			assert.Equal(t, "/etc/cf-proxy/auth-token", container.VolumeMounts[1].MountPath)
+			assert.True(t, container.VolumeMounts[1].ReadOnly)
+
+			require.Len(t, deployment.Spec.Template.Spec.Volumes, 2)
+			volume := deployment.Spec.Template.Spec.Volumes[0]
+			require.NotNil(t, volume.Secret)
+			assert.Equal(t, "edge-token", volume.Secret.SecretName)
+			require.Len(t, volume.Secret.Items, 1,
+				"only the token key is projected, so unrelated keys in the Secret never land on disk")
+			assert.Equal(t, "tunnel-token", volume.Secret.Items[0].Key)
+			assert.Equal(t, "tunnel-token", volume.Secret.Items[0].Path)
+
+			authVolume := deployment.Spec.Template.Spec.Volumes[1]
+			require.NotNil(t, authVolume.Secret)
+			assert.Equal(t, "cf-proxy-edge-auth", authVolume.Secret.SecretName,
+				"without an authTokenSecretRef the controller-generated Secret is mounted")
+			require.Len(t, authVolume.Secret.Items, 1)
+			assert.Equal(t, "auth-token", authVolume.Secret.Items[0].Key)
+			assert.Equal(t, "auth-token", authVolume.Secret.Items[0].Path)
+		})
+	}
 }
 
 // TestProxyDeployment_LongGatewayNameLabelTruncated pins label-value validity
@@ -311,7 +371,7 @@ func TestConfigService_WellKnownGatewayLabels(t *testing.T) {
 func TestProxyNetworkPolicy_WellKnownGatewayLabels(t *testing.T) {
 	t.Parallel()
 
-	netpol := render.ProxyNetworkPolicy(render.NetworkPolicyInput{
+	netpol := render.ProxyNetworkPolicy(&render.NetworkPolicyInput{
 		Gateway:             testInput("edge").Gateway,
 		ControllerNamespace: "cf-system",
 	})
@@ -390,75 +450,39 @@ func filterKeys(all map[string]string, want map[string]string) map[string]string
 }
 
 // TestProxyDeployment_AuthTokenAlwaysWired pins the fail-secure default for
-// the per-Gateway config API: WITHOUT an explicit authTokenSecretRef the
-// mounted auth-token file must come from the controller-GENERATED auth Secret
-// — an unauthenticated tenant config API would accept PUT /config from any
-// pod that can reach it, the exact cross-tenant hijack the dedicated plane
-// exists to prevent. The token is delivered as a mounted Secret file read via
-// PROXY_AUTH_TOKEN_FILE, never a secretKeyRef env, which would sit in
-// /proc/<pid>/environ for the pod's whole life (MIR-1692, mirroring the
-// connector token's MIR-1607).
+// the per-Gateway config API: WITHOUT an explicit authTokenSecretRef the env
+// must wire to the controller-GENERATED auth Secret — an unauthenticated
+// tenant config API would accept PUT /config from any pod that can reach it,
+// the exact cross-tenant hijack the dedicated plane exists to prevent.
 func TestProxyDeployment_AuthTokenAlwaysWired(t *testing.T) {
 	t.Parallel()
 
 	deployment := render.ProxyDeployment(testInput("edge"))
 	container := deployment.Spec.Template.Spec.Containers[0]
 
-	var authEnv, legacyEnv *corev1.EnvVar
+	var authEnv *corev1.EnvVar
 
 	for i := range container.Env {
-		switch container.Env[i].Name {
-		case "PROXY_AUTH_TOKEN_FILE":
+		if container.Env[i].Name == "PROXY_AUTH_TOKEN" {
 			authEnv = &container.Env[i]
-		case "PROXY_AUTH_TOKEN":
-			legacyEnv = &container.Env[i]
 		}
 	}
 
-	require.NotNil(t, authEnv, "PROXY_AUTH_TOKEN_FILE must be wired even without an explicit authTokenSecretRef")
-	assert.Equal(t, "/etc/cf-proxy/auth-token/auth-token", authEnv.Value)
-	assert.Nil(t, legacyEnv, "the bearer token must not be wired through the PROXY_AUTH_TOKEN env")
-
-	var authMount *corev1.VolumeMount
-
-	for i := range container.VolumeMounts {
-		if container.VolumeMounts[i].Name == "auth-token" {
-			authMount = &container.VolumeMounts[i]
-		}
-	}
-
-	require.NotNil(t, authMount, "the auth-token Secret volume must be mounted")
-	assert.Equal(t, "/etc/cf-proxy/auth-token", authMount.MountPath)
-	assert.True(t, authMount.ReadOnly)
-
-	authVolume := findAuthTokenVolume(t, deployment)
-	assert.Equal(t, render.GeneratedAuthSecretName(testInput("edge").Gateway), authVolume.Secret.SecretName)
-	require.Len(t, authVolume.Secret.Items, 1,
-		"only the token key is projected, so unrelated keys in the Secret never land on disk")
-	assert.Equal(t, "auth-token", authVolume.Secret.Items[0].Key)
-	assert.Equal(t, "auth-token", authVolume.Secret.Items[0].Path)
+	require.NotNil(t, authEnv, "PROXY_AUTH_TOKEN must be wired even without an explicit authTokenSecretRef")
+	require.NotNil(t, authEnv.ValueFrom.SecretKeyRef)
+	assert.Equal(t, render.GeneratedAuthSecretName(testInput("edge").Gateway), authEnv.ValueFrom.SecretKeyRef.Name)
+	assert.Equal(t, "auth-token", authEnv.ValueFrom.SecretKeyRef.Key)
 
 	explicit := testInput("edge")
 	explicit.Config.Spec.AuthTokenSecretRef = &v1alpha1.LocalSecretReference{Name: "tenant-auth"}
-	explicitVolume := findAuthTokenVolume(t, render.ProxyDeployment(explicit))
-	assert.Equal(t, "tenant-auth", explicitVolume.Secret.SecretName,
-		"an explicit ref must win over the generated Secret")
-}
+	explicitContainer := render.ProxyDeployment(explicit).Spec.Template.Spec.Containers[0]
 
-// findAuthTokenVolume returns the rendered auth-token Secret volume, failing
-// the test when it is absent.
-func findAuthTokenVolume(t *testing.T, deployment *appsv1.Deployment) *corev1.Volume {
-	t.Helper()
-
-	for i := range deployment.Spec.Template.Spec.Volumes {
-		if deployment.Spec.Template.Spec.Volumes[i].Name == "auth-token" {
-			return &deployment.Spec.Template.Spec.Volumes[i]
+	for _, env := range explicitContainer.Env {
+		if env.Name == "PROXY_AUTH_TOKEN" {
+			assert.Equal(t, "tenant-auth", env.ValueFrom.SecretKeyRef.Name,
+				"an explicit ref must win over the generated Secret")
 		}
 	}
-
-	t.Fatal("the auth-token Secret volume must be rendered")
-
-	return nil
 }
 
 // TestProxyDeployment_NoServiceAccountTokenAutomount pins the hardening for
@@ -712,8 +736,8 @@ func TestRenderedNames_NoSameKindCollisionAcrossGateways(t *testing.T) {
 // TestProxyDeployment_AuthTokenHashAnnotation pins the config-API auth-token
 // rotation contract: the pod template carries a hash of the bearer token so a
 // rotated authTokenSecretRef rolls the pods. Without it the proxy keeps the
-// old token (its mounted PROXY_AUTH_TOKEN_FILE is read once at start) while
-// the controller pushes with the new token — every push 401s until a manual
+// old PROXY_AUTH_TOKEN (a SecretKeyRef env, read once at start) while the
+// controller pushes with the new token — every push 401s until a manual
 // rollout. The Secret watch already re-renders on rotation; this annotation is
 // what makes that re-render a non-identical pod template.
 func TestProxyDeployment_AuthTokenHashAnnotation(t *testing.T) {
@@ -808,12 +832,9 @@ func TestProxyDeployment_OptionalKnobs(t *testing.T) {
 		envByName[env.Name] = env
 	}
 
-	require.Contains(t, envByName, "PROXY_AUTH_TOKEN_FILE")
-	assert.Equal(t, "/etc/cf-proxy/auth-token/auth-token", envByName["PROXY_AUTH_TOKEN_FILE"].Value)
-
-	authVolume := findAuthTokenVolume(t, deployment)
-	assert.Equal(t, "edge-auth", authVolume.Secret.SecretName)
-	assert.Equal(t, "auth-token", authVolume.Secret.Items[0].Key)
+	require.Contains(t, envByName, "PROXY_AUTH_TOKEN")
+	assert.Equal(t, "edge-auth", envByName["PROXY_AUTH_TOKEN"].ValueFrom.SecretKeyRef.Name)
+	assert.Equal(t, "auth-token", envByName["PROXY_AUTH_TOKEN"].ValueFrom.SecretKeyRef.Key)
 
 	require.Contains(t, envByName, "PROXY_TUNNEL_PROTOCOL")
 	assert.Equal(t, "http2", envByName["PROXY_TUNNEL_PROTOCOL"].Value)
@@ -923,4 +944,41 @@ func TestConfigEndpointURL(t *testing.T) {
 
 	url := render.ConfigEndpointURL(input.Gateway, "cluster.local", 0)
 	assert.Equal(t, "http://cf-proxy-edge-config.tenant-a.svc.cluster.local:8081/config", url)
+}
+
+// TestProxyDeployment_TokenFileWithConfigTLS pins that the token-file opt-in
+// and the config API serving certificate coexist: three volumes and three
+// mounts with distinct names and paths, in a fixed order, and both tokens
+// still only by file.
+func TestProxyDeployment_TokenFileWithConfigTLS(t *testing.T) {
+	t.Parallel()
+
+	input := testInput("edge")
+	input.Defaults.TokenFromFile = true
+	input.ConfigTLSSecretName = "cf-proxy-edge-config-tls-0"
+
+	deployment := render.ProxyDeployment(input)
+	podSpec := deployment.Spec.Template.Spec
+	container := podSpec.Containers[0]
+
+	require.Len(t, podSpec.Volumes, 3)
+	assert.Equal(t, "tunnel-token", podSpec.Volumes[0].Name)
+	assert.Equal(t, "auth-token", podSpec.Volumes[1].Name)
+	assert.Equal(t, "config-tls", podSpec.Volumes[2].Name)
+	assert.Equal(t, "cf-proxy-edge-config-tls-0", podSpec.Volumes[2].Secret.SecretName)
+
+	require.Len(t, container.VolumeMounts, 3)
+	assert.Equal(t, "/etc/cf-proxy/tunnel-token", container.VolumeMounts[0].MountPath)
+	assert.Equal(t, "/etc/cf-proxy/auth-token", container.VolumeMounts[1].MountPath)
+	assert.Equal(t, "/etc/cf-proxy/config-tls", container.VolumeMounts[2].MountPath)
+
+	envNames := map[string]string{}
+	for _, env := range container.Env {
+		envNames[env.Name] = env.Value
+	}
+
+	assert.Equal(t, "/etc/cf-proxy/tunnel-token/tunnel-token", envNames["TUNNEL_TOKEN_FILE"])
+	assert.NotContains(t, envNames, "TUNNEL_TOKEN")
+	assert.Equal(t, "/etc/cf-proxy/auth-token/auth-token", envNames["PROXY_AUTH_TOKEN_FILE"])
+	assert.NotContains(t, envNames, "PROXY_AUTH_TOKEN")
 }

@@ -76,9 +76,16 @@ func TestConvertHTTPRoutes_ExternalAuthThatCannotRunFailsClosed(t *testing.T) {
 			target: proxy.DiagnosticAccepted, reason: gatewayv1.RouteReasonUnsupportedValue,
 		},
 		{
-			name: "forwarded body",
+			name: "forwarded body over the limit",
 			mutate: func(auth *gatewayv1.HTTPExternalAuthFilter) {
-				auth.ForwardBody = &gatewayv1.ForwardBodyConfig{MaxSize: 512}
+				auth.ForwardBody = &gatewayv1.ForwardBodyConfig{MaxSize: 65537}
+			},
+			target: proxy.DiagnosticAccepted, reason: gatewayv1.RouteReasonUnsupportedValue,
+		},
+		{
+			name: "control header in allowedResponseHeaders",
+			mutate: func(auth *gatewayv1.HTTPExternalAuthFilter) {
+				auth.HTTPAuthConfig = &gatewayv1.HTTPAuthConfig{AllowedResponseHeaders: []string{"X-User", "transfer-encoding"}}
 			},
 			target: proxy.DiagnosticAccepted, reason: gatewayv1.RouteReasonUnsupportedValue,
 		},
@@ -180,7 +187,9 @@ func TestRouteExternalAuth_AllowAndDeny(t *testing.T) {
 
 	allowed := backendRule(nil, backend.server.URL)
 	allowed.Matches = []proxy.RouteMatch{{Path: &proxy.PathMatch{Type: proxy.PathMatchPathPrefix, Value: "/open"}}}
-	allowed.Filters = []proxy.RouteFilter{externalAuth(allow.server.URL)}
+	allowFilter := externalAuth(allow.server.URL)
+	allowFilter.ExternalAuth.AllowedResponseHeaders = []string{"X-User"}
+	allowed.Filters = []proxy.RouteFilter{allowFilter}
 
 	denied := backendRule(nil, backend.server.URL)
 	denied.Filters = []proxy.RouteFilter{externalAuth(deny.server.URL)}

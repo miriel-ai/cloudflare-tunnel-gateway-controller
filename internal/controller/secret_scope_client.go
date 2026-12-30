@@ -2,143 +2,116 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
+	"github.com/cockroachdb/errors"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// cacheScopeErrorMarker is the fixed fragment of the error
-// controller-runtime's multiNamespaceCache returns for a cached read outside
-// its namespace set (multi_namespace_cache.go, "unable to get/list: …
-// because of unknown namespace for the cache"). It is a plain fmt.Errorf, so
-// text is the only handle callers have on it.
-const cacheScopeErrorMarker = "because of unknown namespace for the cache"
-
-// secretsResource names the resource in the converted error and its details.
 const secretsResource = "secrets"
 
-// causeOutOfScopeNamespace marks the NotFound scopeNotFound converts an
-// out-of-scope read into, so consumers can tell "outside the controller's
-// scoped Secret cache" apart from a Secret that is genuinely absent and
-// surface the remedy instead of a plain "not found" (MIR-1676).
-const causeOutOfScopeNamespace metav1.CauseType = "OutOfScopeNamespace"
-
-// newSecretScopeClient is the manager's client constructor when the Secret
-// cache is scoped to an explicit namespace list (MIR-1607). It wraps the
-// default client so an out-of-scope cached read surfaces as a deterministic
-// NotFound instead of the cache's plain error: every Secret consumer in this
-// controller classifies NotFound as a verdict on the reference (listener
+// newSecretScopeClientFunc returns the manager's client constructor when the
+// Secret cache is scoped to an explicit namespace set. It wraps the default
+// client and answers a Secret read in a namespace outside that set with a
+// NotFound of its own, before the cache is consulted: every Secret consumer in
+// this controller classifies NotFound as a verdict on the reference (listener
 // ResolvedRefs=False, InvalidParameters, a refused client-cert ref) and
 // anything else as transient — and a transient error on one Gateway's Secret
 // would stall its whole partition's config push and requeue forever, while
 // nothing an operator does short of listing the namespace can ever heal it.
-// Within this installation's visibility the Secret genuinely does not exist;
-// the message carries the difference, and the remedy.
-//
-//nolint:gocritic // hugeParam: the signature is controller-runtime's client.NewClientFunc, not ours to change
-func newSecretScopeClient(config *rest.Config, options client.Options) (client.Client, error) {
-	inner, err := client.New(config, options)
-	if err != nil {
-		return nil, err //nolint:wrapcheck // the manager reports its client constructor's error as-is
-	}
+// Within this installation's visibility the Secret genuinely does not exist.
+// The refusal is a secretOutOfScopeError, whose message names the namespace and
+// the remedy; the consumers pass that text through to status. The set is the
+// one the cache is built from, so the two cannot disagree, and the cache still
+// fails closed on its own for a read that ever got past the wrapper.
+func newSecretScopeClientFunc(namespaces map[string]cache.Config) func(*rest.Config, client.Options) (client.Client, error) {
+	return func(config *rest.Config, options client.Options) (client.Client, error) {
+		inner, err := client.New(config, options)
+		if err != nil {
+			return nil, err //nolint:wrapcheck // the manager reports its client constructor's error as-is
+		}
 
-	return &secretScopeClient{Client: inner}, nil
+		return &secretScopeClient{Client: inner, namespaces: namespaces}, nil
+	}
 }
 
-// secretScopeClient converts the scoped cache's out-of-scope read error into
-// a NotFound (see newSecretScopeClient). Only the Secret cache is namespace-
-// scoped, so only Secret reads can produce the marker.
+// secretScopeClient refuses Secret reads outside the scoped cache's namespace
+// set (see newSecretScopeClientFunc). Only the Secret cache is namespace-
+// scoped, so only Secret reads are checked; every other kind, and a Secret
+// list across all namespaces (which the cache itself restricts to its set),
+// passes through.
 type secretScopeClient struct {
 	client.Client
+
+	namespaces map[string]cache.Config
 }
 
 func (c *secretScopeClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-	return scopeNotFound(c.Client.Get(ctx, key, obj, opts...), key.Namespace, key.Name)
+	if _, isSecret := obj.(*corev1.Secret); isSecret && !c.inScope(key.Namespace) {
+		return newSecretOutOfScopeError(key.Namespace, key.Name)
+	}
+
+	return c.Client.Get(ctx, key, obj, opts...) //nolint:wrapcheck // transparent pass-through
 }
 
 func (c *secretScopeClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
-	listOpts := client.ListOptions{}
-	listOpts.ApplyOptions(opts)
+	if _, isSecrets := list.(*corev1.SecretList); isSecrets {
+		listOpts := client.ListOptions{}
+		listOpts.ApplyOptions(opts)
 
-	return scopeNotFound(c.Client.List(ctx, list, opts...), listOpts.Namespace, "")
-}
-
-// scopeNotFound maps the cache's out-of-scope error onto a NotFound
-// StatusError whose message names the namespace and the remedy; every other
-// error (and nil) passes through untouched.
-func scopeNotFound(err error, namespace, name string) error {
-	if err == nil || !strings.Contains(err.Error(), cacheScopeErrorMarker) {
-		return err
+		if listOpts.Namespace != "" && !c.inScope(listOpts.Namespace) {
+			return newSecretOutOfScopeError(listOpts.Namespace, "")
+		}
 	}
 
-	return outOfScopeSecretError(namespace, name)
+	return c.Client.List(ctx, list, opts...) //nolint:wrapcheck // transparent pass-through
 }
 
-// outOfScopeSecretError builds the deterministic NotFound for a Secret read
-// outside the scoped cache: the message names the namespace and the remedy,
-// and the causeOutOfScopeNamespace cause makes it detectable for
-// secretScopeMessage.
-func outOfScopeSecretError(namespace, name string) *apierrors.StatusError {
-	what := "its " + secretsResource
+func (c *secretScopeClient) inScope(namespace string) bool {
+	_, ok := c.namespaces[namespace]
+
+	return ok
+}
+
+// secretOutOfScopeError is the NotFound StatusError the wrapper returns for a
+// Secret outside the cache's namespace set. It is its own type so a consumer
+// can tell it from an ordinary NotFound without matching text.
+type secretOutOfScopeError struct {
+	*apierrors.StatusError
+}
+
+func newSecretOutOfScopeError(namespace, name string) error {
+	what := secretsResource
 	if name != "" {
 		what = fmt.Sprintf("secret %q", name)
 	}
 
-	// Word order matters: the namespace (bounded at 63 by Kubernetes) and the
-	// remedy come before the variable-length Secret name (up to 253), so when
-	// a consumer caps the message at maxConditionMessageLength the cut can
-	// only ever eat the name — never the remedy.
-	return &apierrors.StatusError{ErrStatus: metav1.Status{
+	return &secretOutOfScopeError{StatusError: &apierrors.StatusError{ErrStatus: metav1.Status{
 		Status: metav1.StatusFailure,
 		Code:   http.StatusNotFound,
 		Reason: metav1.StatusReasonNotFound,
 		Message: fmt.Sprintf(
-			"namespace %q is outside the controller's scoped Secret cache (--secret-namespaces); "+
-				"list it in perGatewayDataPlanes.extraSecretNamespaces to admit %s",
-			namespace, what),
-		Details: &metav1.StatusDetails{
-			Kind:   secretsResource,
-			Name:   name,
-			Causes: []metav1.StatusCause{{Type: causeOutOfScopeNamespace}},
-		},
-	}}
+			"%s not readable: namespace %q is outside the controller's scoped Secret cache (--secret-namespaces); "+
+				"list it in perGatewayDataPlanes.extraSecretNamespaces to admit it",
+			what, namespace),
+		Details: &metav1.StatusDetails{Kind: secretsResource, Name: name},
+	}}}
 }
 
-// missingSecretMessage builds the operator-facing condition message for a
-// NotFound certificate-Secret read: the scope diagnostic (with its remedy)
-// when the scoped cache refused the read, plain not-found when the Secret is
-// genuinely absent. Capped at maxConditionMessageLength; the scope
-// diagnostic's word order guarantees a cut only ever eats the Secret name.
-func missingSecretMessage(err error, namespace, name string) string {
-	if scopeMsg, ok := secretScopeMessage(err); ok {
-		return truncateMessage(scopeMsg)
+// secretNotFoundMessage is the text a consumer writes for a NotFound Secret
+// read: the wrapper's own message (with the remedy) when the read was refused
+// for being outside the scoped cache, fallback otherwise.
+func secretNotFoundMessage(err error, fallback string) string {
+	var outOfScope *secretOutOfScopeError
+	if errors.As(err, &outOfScope) {
+		return outOfScope.Error()
 	}
 
-	return truncateMessage(fmt.Sprintf("Secret %s/%s not found", namespace, name))
-}
-
-// secretScopeMessage returns the scope diagnostic when err is (or wraps) the
-// NotFound outOfScopeSecretError builds, and false for every other error —
-// notably a plain NotFound for a Secret that is genuinely absent. Consumers
-// use it to put the out-of-scope remedy on their operator-facing condition
-// message instead of reporting the Secret as missing.
-func secretScopeMessage(err error) (string, bool) {
-	var statusErr *apierrors.StatusError
-	if !errors.As(err, &statusErr) || statusErr.ErrStatus.Details == nil {
-		return "", false
-	}
-
-	for _, cause := range statusErr.ErrStatus.Details.Causes {
-		if cause.Type == causeOutOfScopeNamespace {
-			return statusErr.ErrStatus.Message, true
-		}
-	}
-
-	return "", false
+	return fallback
 }
