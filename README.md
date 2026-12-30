@@ -28,7 +28,7 @@ Expose in-cluster services through a Cloudflare Tunnel using standard Gateway AP
 - Leader election for high-availability deployments
 - Multi-arch images (amd64, arm64), signed with cosign
 
-> **Warning:** The controller assumes **exclusive ownership** of the tunnel configuration. It removes any ingress rules not managed by HTTPRoute/GRPCRoute resources. Do not point it at a tunnel that has manually configured routes or is shared with other systems. (This applies wherever the controller holds a credential for the tunnel; a tunnel whose plane has none — the shared plane in no-API mode — is never touched.)
+> **Warning:** The controller assumes **exclusive ownership** of the tunnel configuration. It removes any ingress rules not managed by HTTPRoute/GRPCRoute resources. Do not point it at a tunnel that has manually configured routes or is shared with other systems.
 
 ## miriel-ai fork: images
 
@@ -64,8 +64,6 @@ Upstream sync runs daily from miriel-infra's fork-sync job (MIR-2548).
 ## L7 Proxy
 
 The controller runs an in-process L7 reverse proxy inside the cloudflared process via the `OverrideProxy` hook (using a [fork of cloudflared](https://github.com/miriel-ai/cloudflared)). All tunnel traffic is intercepted by the proxy, which applies Gateway API routing rules — hostname, path, header, query and method matching, filters, and weighted backend selection — before forwarding to backends. The tunnel ingress document the controller writes through the Cloudflare API only feeds the Cloudflare dashboard; request routing is handled entirely by the proxy, so HTTPRoute features work end-to-end regardless of Cloudflare Tunnel's native capabilities.
-
-Because of that, the API credential itself is optional: omit `cloudflareCredentialsSecretRef` and the controller runs in [no-API mode](https://cf.k8s.lex.la/latest/configuration/gatewayclassconfig/#no-api-mode) — the shared data plane makes no Cloudflare API calls, needs nothing beyond its connector token, and its dashboard-only ingress document is left to whoever owns the tunnel. Per-Gateway dedicated data planes still need a credential, because tunnel-ownership claims are verified against Cloudflare: one that supplies its own through its `GatewayConfig` keeps that credential in the cluster and keeps making API calls for its claim checks and document writes; one that supplies none is refused. Only a cluster with no `GatewayConfig` credential overrides makes no API calls at all.
 
 See [L7 Proxy Architecture](https://cf.k8s.lex.la/latest/development/architecture/) for full details.
 
@@ -131,7 +129,7 @@ The conformance badge names the [report accepted upstream](https://github.com/ku
 
 - Kubernetes cluster with Gateway API CRDs installed
 - Cloudflare account with a pre-created Cloudflare Tunnel
-- Cloudflare API token with tunnel permissions (optional — without one the controller runs in no-API mode and leaves the dashboard-only ingress document unmanaged)
+- Cloudflare API token with tunnel permissions (optional)
 
 ### Create Cloudflare Tunnel
 
@@ -155,11 +153,11 @@ Create an API token at [Cloudflare API Tokens](https://dash.cloudflare.com/profi
 
 Account ID is auto-detected from the API token when not explicitly provided (works if the token has access to a single account).
 
-The token is optional. Skip it (and omit `cloudflareCredentialsSecretRef`) to run in no-API mode: shared-plane routing is unaffected, and the controller stops maintaining the dashboard-only tunnel ingress document. Dedicated per-Gateway planes still need a credential, so a dedicated Gateway without a `GatewayConfig` credential override is refused. Use it when a central system owns the tunnel's configuration and the cluster should hold nothing stronger than its own connector token — which also means supplying no per-`GatewayConfig` credential overrides, since those are stored and used like any credential.
+The token is optional: the [no-API mode](https://cf.k8s.lex.la/latest/configuration/gatewayclassconfig/#no-api-mode) runs without it.
 
 ## Installation
 
-Helm is the only supported installation method. It handles CRD installation, RBAC setup, and provides a simple upgrade path.
+Helm is the only supported installation method. It installs the CRDs and RBAC on the first install; `helm upgrade` does not update the CRDs, so apply them by hand on each upgrade as described in [CRD upgrades](https://cf.k8s.lex.la/latest/upgrading/#crd-upgrades).
 
 ```bash
 helm install cloudflare-tunnel-gateway-controller \
@@ -233,7 +231,7 @@ The L7 proxy handles routing for every tunnel request, so most Gateway API behav
 - `BackendTLSPolicy` (proxy → backend TLS) is supported at minimum-viable scope: core `Service` targets only, explicit `CACertificateRefs` only (a `ConfigMap`, or a `ClusterTrustBundle` where the cluster serves `certificates.k8s.io/v1`), `Hostname` and `URI` SANs, backend mTLS via the Gateway's `clientCertificateRef`. A `ServiceImport` backend is dialed plaintext.
 - Backend WebSocket via `appProtocol: kubernetes.io/ws` (and `/wss` with a `BackendTLSPolicy`).
 - `timeouts.request` / `timeouts.backendRequest` are enforced as header-only deadlines, so streaming responses (SSE, chunked, gRPC server-streaming) keep flowing past the deadline.
-- `retry` retries a listed status code, or a transport error where the connection could not be established or an HTTP/2 backend refused the stream, at most 10 times and at least 10ms apart. A connection reset or a `timeouts.backendRequest` expiry after the request was sent is not retried. A request body over 64 KiB, or a streamed one the first attempt did not finish sending, is not resent once the proxy has started reading it.
+- `retry` retries a listed status code, or a transport error where the connection could not be established or an HTTP/2 backend refused the stream, at most 10 times and at least 10ms apart. A connection reset or a `timeouts.backendRequest` expiry after the request was sent is not retried. A request body over 64 KiB, a streamed one the first attempt did not finish sending, or one that has not fully arrived within 5 seconds is not resent once the proxy has started reading it.
 - Unavailable backends in a weighted rule return a status (`500`/`503`, gRPC `UNAVAILABLE`) for their share rather than dialing a dead address, so the other backends keep serving.
 - A match pattern the proxy cannot compile drops its own rule, reported on the route that carries it; other rules and other routes keep serving.
 - `RequestMirror` copies are dropped once a filter is at its in-flight dispatch cap (`proxy.mirror.maxInFlight`, counted by `cftunnel_proxy_mirror_dropped_total`), so a mirror backend that stops answering cannot grow the proxy's memory with request rate.
@@ -299,7 +297,7 @@ For security issues, please see [SECURITY.md](SECURITY.md).
 
 The proxy's config API (where the controller pushes routing changes) is authenticated, served over TLS with certificates the controller issues itself, and network-restricted by default — see the [Security reference](https://cf.k8s.lex.la/latest/reference/security/).
 
-The proxy reads its tunnel connector token from a mounted Secret file (`TUNNEL_TOKEN_FILE`), never from a process environment variable. Installations that only use the shared data plane can set `perGatewayDataPlanes.enabled=false` to drop the cluster-wide RBAC that exists only for per-Gateway data planes — including cluster-wide Secret access, which becomes namespaced Roles with the controller's cache scoped to match; Gateways requesting a dedicated plane are then refused with a clear condition — see the [Security reference](https://cf.k8s.lex.la/latest/reference/security/).
+By default the proxy gets its tunnel connector token as a `TUNNEL_TOKEN` environment variable. Setting `proxy.tunnelTokenFromFile=true` mounts it as a Secret file (`TUNNEL_TOKEN_FILE`) instead, which keeps it out of `/proc/<pid>/environ` and anything that captures the process environment; that needs a proxy image that supports `TUNNEL_TOKEN_FILE`. Installations that only use the shared data plane can set `perGatewayDataPlanes.enabled=false` to drop the cluster-wide RBAC that exists only for per-Gateway data planes — including cluster-wide Secret access, which becomes namespaced Roles with the controller's cache scoped to match; Gateways requesting a dedicated plane are then refused with a clear condition — see the [Security reference](https://cf.k8s.lex.la/latest/reference/security/).
 
 For multi-tenant deployments — isolation boundaries, hostname-ownership enforcement, and per-Gateway data planes — see the [Multi-Tenancy guide](https://cf.k8s.lex.la/latest/guides/multi-tenancy/).
 

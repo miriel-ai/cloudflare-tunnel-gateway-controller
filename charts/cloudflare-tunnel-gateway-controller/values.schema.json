@@ -15,9 +15,14 @@
           "type": "string",
           "description": "Name of the GatewayClassConfig the GatewayClass references. With create it names the created object and defaults to the release fullname; without create, set it to reference an existing GatewayClassConfig"
         },
+        "noAPIMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run without Cloudflare API credentials: the GatewayClassConfig is rendered without a credentials reference and cloudflareCredentialsSecretRef and accountId must stay empty"
+        },
         "cloudflareCredentialsSecretRef": {
           "type": "object",
-          "description": "Reference to Secret containing Cloudflare API credentials",
+          "description": "Reference to Secret containing Cloudflare API credentials (required unless noAPIMode is true)",
           "properties": {
             "name": {
               "type": "string",
@@ -47,6 +52,11 @@
           "default": false,
           "description": "Allow a Gateway with a dedicated data plane to claim a tunnel another namespace or the GatewayClass already serves"
         },
+        "restrictPerGatewayEgress": {
+          "type": "boolean",
+          "default": false,
+          "description": "Restrict the egress of every dedicated data plane of the class to the shared proxy's restricted set, with the edge peers from networkPolicy.cloudflareIpRanges"
+        },
         "maxDataPlanesPerNamespace": {
           "type": ["integer", "null"],
           "minimum": 1,
@@ -70,18 +80,22 @@
     },
     "perGatewayDataPlanes": {
       "type": "object",
+      "additionalProperties": false,
       "description": "Per-Gateway dedicated data planes: the installation-level switch and the RBAC that exists only for it",
       "properties": {
         "enabled": {
           "type": "boolean",
-          "description": "Serve per-Gateway dedicated data planes; false leaves out the cluster-wide write RBAC and cluster-wide Secret access, moving Secret reads to namespaced Roles with the controller cache scoped to match",
+          "description": "Serve per-Gateway dedicated data planes; false leaves out the cluster-wide write RBAC for rendered data planes (Deployments, Services, HPAs, NetworkPolicies) and cluster-wide Secret access, moving Secret reads to namespaced Roles with the controller cache scoped to match",
           "default": true
         },
         "extraSecretNamespaces": {
           "type": "array",
           "description": "Namespaces beyond the release namespace the controller may read Secrets in when enabled is false",
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
           }
         }
       }
@@ -135,7 +149,7 @@
             },
             "endpoint": {
               "type": "string",
-              "description": "OTLP/gRPC collector endpoint. Bare host:port uses plaintext gRPC; an http:// or https:// prefix selects plaintext vs TLS. Empty defers to the standard OTEL_EXPORTER_OTLP_ENDPOINT environment variables."
+              "description": "OTLP/gRPC collector endpoint. Bare host:port uses plaintext gRPC; an http:// or https:// prefix selects plaintext vs TLS; unix:///path, unix-abstract:///name, dns:///host:port and passthrough:///host:port are also accepted, all plaintext. Empty defers to the standard OTEL_EXPORTER_OTLP_ENDPOINT environment variables."
             },
             "sampleRate": {
               "type": "number",
@@ -155,7 +169,7 @@
         "enabled": {
           "type": "boolean",
           "description": "Enable leader election",
-          "default": false
+          "default": true
         },
         "namespace": {
           "type": "string",
@@ -163,8 +177,8 @@
         },
         "leaseName": {
           "type": "string",
-          "description": "Name of the leader election lease",
-          "default": "cloudflare-tunnel-gateway-controller-leader"
+          "description": "Name of the leader election lease; empty uses <fullname>-leader",
+          "default": ""
         }
       }
     },
@@ -615,7 +629,7 @@
         },
         "cloudflareIpRanges": {
           "type": "object",
-          "description": "Cloudflare IP ranges for the controller policy's Cloudflare-egress rule and the proxy policy's edge-egress rule. Emptying both lists fails the render while networkPolicy.enabled is on, or while proxy.networkPolicy.enabled and proxy.networkPolicy.egressRestricted are both on; see the value comment for why.",
+          "description": "Cloudflare IP ranges for the controller policy's Cloudflare-egress rule, the proxy policy's edge-egress rule, and the controller's --cloudflare-ip-ranges for per-Gateway planes of a class with restrictPerGatewayEgress. Emptying both lists fails the render while networkPolicy.enabled is on, or while proxy.networkPolicy.enabled and proxy.networkPolicy.egressRestricted are both on; see the value comment for why.",
           "properties": {
             "ipv4": {
               "type": "array",
@@ -658,55 +672,13 @@
           "default": false
         },
         "labelKey": {
-          "type": "string",
           "description": "Namespace label carrying the tenant's allowed hostname suffix.",
           "default": "cf.k8s.lex.la/hostname-suffix",
-          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[a-zA-Z0-9]([-a-zA-Z0-9_.]*[a-zA-Z0-9])?$",
-          "maxLength": 317
+          "$ref": "#/$defs/labelKey"
         },
         "namespaceSelector": {
-          "type": "object",
           "description": "LabelSelector scoping which namespaces are policed (applied to both layers). Empty polices every namespace.",
-          "properties": {
-            "matchLabels": {
-              "type": "object",
-              "additionalProperties": {
-                "type": "string"
-              }
-            },
-            "matchExpressions": {
-              "type": "array",
-              "items": {
-                "type": "object",
-                "required": [
-                  "key",
-                  "operator"
-                ],
-                "properties": {
-                  "key": {
-                    "type": "string"
-                  },
-                  "operator": {
-                    "type": "string",
-                    "enum": [
-                      "In",
-                      "NotIn",
-                      "Exists",
-                      "DoesNotExist"
-                    ]
-                  },
-                  "values": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    }
-                  }
-                },
-                "additionalProperties": false
-              }
-            }
-          },
-          "additionalProperties": false
+          "$ref": "#/$defs/labelSelector"
         },
         "admissionPolicy": {
           "type": "boolean",
@@ -846,6 +818,11 @@
             }
           }
         },
+        "tunnelTokenFromFile": {
+          "type": "boolean",
+          "description": "Deliver the tunnel token to the shared proxy and every per-Gateway data plane as a mounted file named by TUNNEL_TOKEN_FILE instead of a TUNNEL_TOKEN env var; needs a proxy image that supports TUNNEL_TOKEN_FILE",
+          "default": false
+        },
         "authTokenSecretRef": {
           "type": "object",
           "description": "Secret reference for the config API Bearer token (PROXY_AUTH_TOKEN); the config API is always authenticated -- when name is empty the controller generates and manages the Secret automatically",
@@ -942,7 +919,7 @@
             },
             "endpoint": {
               "type": "string",
-              "description": "OTLP/gRPC collector endpoint. Bare host:port uses plaintext gRPC; an http:// or https:// prefix selects plaintext vs TLS. Empty defers to the standard OTEL_EXPORTER_OTLP_ENDPOINT environment variables."
+              "description": "OTLP/gRPC collector endpoint. Bare host:port uses plaintext gRPC; an http:// or https:// prefix selects plaintext vs TLS; unix:///path, unix-abstract:///name, dns:///host:port and passthrough:///host:port are also accepted, all plaintext. Empty defers to the standard OTEL_EXPORTER_OTLP_ENDPOINT environment variables."
             },
             "sampleRate": {
               "type": "number",
@@ -1077,48 +1054,8 @@
               }
             },
             "monitoringNamespaceSelector": {
-              "type": "object",
-              "properties": {
-                "matchLabels": {
-                  "type": "object",
-                  "additionalProperties": {
-                    "type": "string"
-                  }
-                },
-                "matchExpressions": {
-                  "type": "array",
-                  "items": {
-                    "type": "object",
-                    "required": [
-                      "key",
-                      "operator"
-                    ],
-                    "properties": {
-                      "key": {
-                        "type": "string"
-                      },
-                      "operator": {
-                        "type": "string",
-                        "enum": [
-                          "In",
-                          "NotIn",
-                          "Exists",
-                          "DoesNotExist"
-                        ]
-                      },
-                      "values": {
-                        "type": "array",
-                        "items": {
-                          "type": "string"
-                        }
-                      }
-                    },
-                    "additionalProperties": false
-                  }
-                }
-              },
-              "additionalProperties": false,
-              "description": "LabelSelector for namespaces additionally allowed to reach the per-Gateway config-API/metrics port. Empty = the controller pod only."
+              "description": "LabelSelector for namespaces additionally allowed to reach the per-Gateway config-API/metrics port. Empty = the controller pod only.",
+              "$ref": "#/$defs/labelSelector"
             }
           },
           "additionalProperties": false
@@ -1226,6 +1163,100 @@
           "additionalProperties": false
         }
       }
+    }
+  },
+  "$defs": {
+    "labelKey": {
+      "type": "string",
+      "allOf": [
+        {
+          "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[a-zA-Z0-9]([-a-zA-Z0-9_.]{0,61}[a-zA-Z0-9])?$"
+        },
+        {
+          "pattern": "^([^/]{1,253}/)?[^/]+$"
+        }
+      ]
+    },
+    "labelValue": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$"
+    },
+    "labelSelector": {
+      "type": "object",
+      "properties": {
+        "matchLabels": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^([^/]{1,253}/)?[^/]+$"
+          },
+          "patternProperties": {
+            "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[a-zA-Z0-9]([-a-zA-Z0-9_.]{0,61}[a-zA-Z0-9])?$": {
+              "$ref": "#/$defs/labelValue"
+            }
+          },
+          "additionalProperties": false
+        },
+        "matchExpressions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "key",
+              "operator"
+            ],
+            "properties": {
+              "key": {
+                "$ref": "#/$defs/labelKey"
+              },
+              "operator": {
+                "type": "string",
+                "enum": [
+                  "In",
+                  "NotIn",
+                  "Exists",
+                  "DoesNotExist"
+                ]
+              },
+              "values": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/labelValue"
+                }
+              }
+            },
+            "additionalProperties": false,
+            "if": {
+              "properties": {
+                "operator": {
+                  "enum": [
+                    "In",
+                    "NotIn"
+                  ]
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "values"
+              ],
+              "properties": {
+                "values": {
+                  "minItems": 1
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "values": {
+                  "maxItems": 0
+                }
+              }
+            }
+          }
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

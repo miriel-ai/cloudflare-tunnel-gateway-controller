@@ -26,24 +26,16 @@ type GatewayClassConfigSpec struct {
 	// The Secret must hold a valid Cloudflare API token under the key named by
 	// Key, which defaults to "api-token".
 	//
-	// Optional. Without it the controller runs in no-API mode: the shared
-	// data plane makes no Cloudflare API calls and its tunnel's ingress
-	// document goes unmanaged — the document only feeds the Cloudflare
-	// dashboard, and request routing is handled entirely by the in-process
-	// proxy, so Gateways, HTTPRoutes and GRPCRoutes work unchanged. Use it
-	// when another system owns the tunnel's configuration and the cluster
-	// should hold only the connector token. Per-Gateway dedicated data planes
-	// need an API credential to verify their tunnel claims, so in no-API mode
-	// they are refused unless their GatewayConfig carries its own credentials
-	// override — and a plane with an override keeps that credential in its
-	// namespace and keeps calling the API for its claim checks and document
-	// writes, so the cluster is API-silent only with no overrides anywhere.
+	// Optional. Without it the controller runs in no-API mode and makes no
+	// Cloudflare API calls for the shared data plane; see
+	// https://cf.k8s.lex.la/latest/configuration/gatewayclassconfig/#no-api-mode.
 	// +optional
 	CloudflareCredentialsSecretRef *SecretReference `json:"cloudflareCredentialsSecretRef,omitempty"`
 
 	// AccountID is the Cloudflare account ID. Optional - if not specified, it will be
 	// read from the credentials secret ("account-id" key) or auto-detected if the API token
-	// has access to only one account.
+	// has access to only one account. Ignored when CloudflareCredentialsSecretRef
+	// is unset (no-API mode): no API call needs an account.
 	//
 	// When set, must be a 32-character lowercase hexadecimal string -- the format
 	// Cloudflare uses for account IDs. Validated server-side via a CRD-level CEL
@@ -110,6 +102,31 @@ type GatewayClassConfigSpec struct {
 	// +kubebuilder:validation:Minimum=1
 	MaxDataPlanesPerNamespace *int32 `json:"maxDataPlanesPerNamespace,omitempty"`
 
+	// RestrictPerGatewayEgress narrows the egress of the per-Gateway data
+	// planes of this class, and only those: the shared proxy's egress is set
+	// by the chart value proxy.networkPolicy.egressRestricted, which this
+	// field neither reads nor changes. The planes get the rules that value
+	// gives the shared proxy: DNS on port 53, the controller's Cloudflare IP
+	// ranges on TCP 443 and TCP and UDP 7844, and TCP to pods in any
+	// namespace.
+	//
+	// Backends and authorization services outside the cluster stop being
+	// reachable from these planes. NetworkPolicies are additive, so a tenant
+	// allowed to create NetworkPolicies in its namespace can open egress for
+	// its own plane again.
+	//
+	// While the controller cannot render the policy, because it runs with
+	// --render-network-policy=false or has no usable Cloudflare IP ranges, turning
+	// this on restricts nothing: the class's Gateways with a dedicated data
+	// plane are refused with Accepted=False/InvalidParameters, no new plane is
+	// rendered, and a plane already running keeps the NetworkPolicy it had,
+	// so one rendered before the field was set stays unrestricted.
+	// Check the Gateways' Accepted condition after turning it on. It lives
+	// here, on the cluster-scoped GatewayClassConfig, so a tenant cannot
+	// switch it off.
+	// +optional
+	RestrictPerGatewayEgress bool `json:"restrictPerGatewayEgress,omitempty"`
+
 	// PerGatewayDataPlanes makes a dedicated data plane the default for every
 	// Gateway of this class. Omitted, a Gateway without
 	// spec.infrastructure.parametersRef is served by the shared data plane.
@@ -132,6 +149,11 @@ type PerGatewayDataPlanes struct {
 	// two are never merged. Tunnel arbitration, AllowSharedTunnels and
 	// MaxDataPlanesPerNamespace apply to these Gateways as to any other with
 	// a dedicated data plane.
+	//
+	// A controller that runs with dedicated data planes disabled refuses
+	// every Gateway of such a class with
+	// Accepted=False/PerGatewayDataPlanesDisabled, whether or not the
+	// GatewayConfig exists.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253

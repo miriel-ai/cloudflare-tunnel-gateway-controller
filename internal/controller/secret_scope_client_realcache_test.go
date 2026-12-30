@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -17,13 +18,11 @@ import (
 
 // newScopedSecretCacheAndClient builds a REAL controller-runtime cache via
 // cache.New, with the exact ByObject Secret scoping manager.go configures, and
-// the production client on top of it: newSecretScopeClient — the manager's
+// the production client on top of it: newSecretScopeClientFunc — the manager's
 // NewClient — reading through the cache. No API server is involved: a static
 // RESTMapper stands in for discovery (Secret is namespaced), and the
 // multi-namespace cache refuses an out-of-scope read before touching any
-// informer — that refusal is the error under test. Because the error comes
-// from the vendored cache itself, a controller-runtime upgrade that rewords it
-// fails these tests, where hand-copied strings would keep passing (MIR-1691).
+// informer.
 func newScopedSecretCacheAndClient(t *testing.T, namespaces ...string) (cache.Cache, client.Client) {
 	t.Helper()
 
@@ -54,7 +53,7 @@ func newScopedSecretCacheAndClient(t *testing.T, namespaces ...string) (cache.Ca
 	})
 	require.NoError(t, err)
 
-	wrapped, err := newSecretScopeClient(config, client.Options{
+	wrapped, err := newSecretScopeClientFunc(scoped)(config, client.Options{
 		Scheme: scheme,
 		Mapper: mapper,
 		Cache:  &client.CacheOptions{Reader: scopedCache},
@@ -64,26 +63,36 @@ func newScopedSecretCacheAndClient(t *testing.T, namespaces ...string) (cache.Ca
 	return scopedCache, wrapped
 }
 
-// TestCacheScopeErrorMarker_MatchesRealCacheError pins cacheScopeErrorMarker
-// to the error the vendored multi-namespace cache actually returns for a read
-// outside its namespace set, for both Get and List. If this fails after a
-// controller-runtime bump, the cache reworded its out-of-scope error:
-// update cacheScopeErrorMarker (secret_scope_client.go) to the new fixed
-// fragment — and first check whether the new controller-runtime exposes a
-// typed error for it, which would replace text matching entirely.
-func TestCacheScopeErrorMarker_MatchesRealCacheError(t *testing.T) {
+// TestSecretScopeClient_RealCacheFailsClosed pins both layers of the scoping
+// against the vendored cache. The wrapper answers an unlisted namespace with a
+// NotFound on its own; and the cache underneath still refuses the same read, so
+// a wrapper that ever stopped intercepting would fail closed (a plain error)
+// instead of reading a Secret the RBAC does not cover.
+func TestSecretScopeClient_RealCacheFailsClosed(t *testing.T) {
 	t.Parallel()
 
-	scopedCache, _ := newScopedSecretCacheAndClient(t, "listed")
+	scopedCache, wrapped := newScopedSecretCacheAndClient(t, "listed")
+	key := types.NamespacedName{Namespace: "unlisted", Name: "edge-cert"}
 
-	getErr := scopedCache.Get(context.Background(),
-		types.NamespacedName{Namespace: "unlisted", Name: "edge-cert"}, &corev1.Secret{})
-	require.Error(t, getErr)
-	assert.Contains(t, getErr.Error(), cacheScopeErrorMarker,
-		"the real cache's out-of-scope Get error no longer carries the marker; the wrapper would pass it through as transient and the partition would requeue forever")
+	err := wrapped.Get(context.Background(), key, &corev1.Secret{})
+	require.Error(t, err)
+	assert.True(t, apierrors.IsNotFound(err))
+
+	// The cache is never started, so every read it serves fails with
+	// ErrCacheNotStarted. A listed namespace shows that; an unlisted one must
+	// fail for a different reason, the scoping, or the scoping is not applied.
+	var notStarted *cache.ErrCacheNotStarted
+
+	inScopeErr := scopedCache.Get(context.Background(),
+		types.NamespacedName{Namespace: "listed", Name: "edge-cert"}, &corev1.Secret{})
+	require.ErrorAs(t, inScopeErr, &notStarted, "control: an in-scope read reaches the unstarted cache")
+
+	cacheErr := scopedCache.Get(context.Background(), key, &corev1.Secret{})
+	require.Error(t, cacheErr, "the cache itself must refuse an out-of-scope Secret read")
+	assert.False(t, apierrors.IsNotFound(cacheErr), "that refusal is the cache's own, not a NotFound")
+	assert.NotErrorAs(t, cacheErr, &notStarted, "the out-of-scope read must be refused by the namespace scoping")
 
 	listErr := scopedCache.List(context.Background(), &corev1.SecretList{}, client.InNamespace("unlisted"))
-	require.Error(t, listErr)
-	assert.Contains(t, listErr.Error(), cacheScopeErrorMarker,
-		"the real cache's out-of-scope List error no longer carries the marker; the wrapper would pass it through as transient and the partition would requeue forever")
+	require.Error(t, listErr, "the cache itself must refuse an out-of-scope Secret list")
+	assert.NotErrorAs(t, listErr, &notStarted, "the out-of-scope list must be refused by the namespace scoping")
 }

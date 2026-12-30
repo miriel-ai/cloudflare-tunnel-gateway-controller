@@ -102,9 +102,15 @@ func listenerFilterModes() []listenerFilterMode {
 			}),
 		},
 		{
-			name: "forwarded body", class: modeUnsupported, objects: ownService,
+			name: "forwarded body over the limit", class: modeUnsupported, objects: ownService,
 			filters: authFiltersWith(func(auth *gatewayv1.HTTPExternalAuthFilter) {
-				auth.ForwardBody = &gatewayv1.ForwardBodyConfig{MaxSize: 512}
+				auth.ForwardBody = &gatewayv1.ForwardBodyConfig{MaxSize: 65537}
+			}),
+		},
+		{
+			name: "control header in allowedResponseHeaders", class: modeUnsupported, objects: ownService,
+			filters: authFiltersWith(func(auth *gatewayv1.HTTPExternalAuthFilter) {
+				auth.HTTPAuthConfig = &gatewayv1.HTTPAuthConfig{AllowedResponseHeaders: []string{"Content-Length"}}
 			}),
 		},
 		{

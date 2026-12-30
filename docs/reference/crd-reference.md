@@ -12,7 +12,7 @@ GatewayClassConfig provides tunnel configuration for the controller. It is refer
 
 ### Spec
 
-The spec carries only the contract the controller needs for Cloudflare API calls: `tunnelID`, and the optional `cloudflareCredentialsSecretRef` (omit it for [no-API mode](../configuration/gatewayclassconfig.md#no-api-mode)), `accountId`, `allowSharedTunnels`, `maxDataPlanesPerNamespace` and `perGatewayDataPlanes`. Every field is described in [GatewayClassConfigSpec](api.md#gatewayclassconfigspec). Proxy-side configuration (tunnel token, replicas, liveness probes) lives in the Helm chart `proxy.*` values; see [Helm chart reference](helm-chart.md). For the data-plane cap, see also the [Per-Gateway Isolation guide](../guides/per-gateway-isolation.md).
+The spec carries only the contract the controller needs for Cloudflare API calls: `tunnelID`, and the optional `cloudflareCredentialsSecretRef` (omit it for [no-API mode](../configuration/gatewayclassconfig.md#no-api-mode)), `accountId`, `allowSharedTunnels`, `maxDataPlanesPerNamespace`, `restrictPerGatewayEgress` and `perGatewayDataPlanes`. Every field is described in [GatewayClassConfigSpec](api.md#gatewayclassconfigspec). Proxy-side configuration (tunnel token, replicas, liveness probes) lives in the Helm chart `proxy.*` values; see [Helm chart reference](helm-chart.md). For the data-plane cap, see also the [Per-Gateway Isolation guide](../guides/per-gateway-isolation.md).
 
 ### Example
 
@@ -202,11 +202,12 @@ spec:
 |-----------|--------|--------|-------------|
 | `Accepted` | `True` | `Accepted` | Gateway accepted by controller |
 | `Accepted` | `True` or `False` | `ListenersNotValid` | One or more own listeners are invalid: they conflict (every listener of a conflicting set carries `Conflicted: True`), use a protocol other than HTTP or HTTPS, or have an `allowedRoutes.namespaces.selector` that does not parse. `False` only when no listener is valid; per-listener status names the problem without quoting the selector. The message names the conflicted listeners and the accepted ones |
-| `Accepted` | `False` | `InvalidParameters` | The Gateway's configuration cannot be resolved: the GatewayClass `parametersRef` chain is invalid or names a GatewayClassConfig or Secret that does not exist, the per-Gateway `parametersRef` is invalid, no proxy image is configured, or the Gateway claims a Cloudflare Tunnel it does not own. A read that fails for any other reason, `Forbidden` included, is retried and leaves the status and address unchanged |
+| `Accepted` | `False` | `InvalidParameters` | The Gateway's configuration cannot be resolved: the GatewayClass `parametersRef` chain is invalid or names a GatewayClassConfig or Secret that does not exist, the per-Gateway `parametersRef` is invalid, no proxy image is configured, the class sets `restrictPerGatewayEgress` while the controller runs with `--render-network-policy=false` or without usable `--cloudflare-ip-ranges`, or the Gateway claims a Cloudflare Tunnel it does not own. A read that fails for any other reason, `Forbidden` included, is retried and leaves the status and address unchanged |
 | `Accepted` | `False` | `DataPlaneQuotaExceeded` | The Gateway's namespace already holds as many dedicated data planes as `maxDataPlanesPerNamespace` allows. Implementation-specific reason; the oldest Gateways by creation timestamp keep their planes |
+| `Accepted` | `False` | `PerGatewayDataPlanesDisabled` | The Gateway asks for a dedicated data plane, through its own `spec.infrastructure.parametersRef` or the class default GatewayConfig, and the controller runs with `--per-gateway-data-planes=false` (chart value `perGatewayDataPlanes.enabled=false`). Implementation-specific reason; the Gateway also gets a Warning Event with the same reason |
 | `Programmed` | `True` | `Programmed` | Gateway configured in Cloudflare |
 | `Programmed` | `False` | `Invalid` | The Gateway is not accepted: its configuration cannot be resolved, it was refused the tunnel it claimed, or it has no valid listener of its own and no attached ListenerSet (see the `Accepted` reason above) |
-| `Programmed` | `False` | `NoResources` | The Gateway's namespace is at its dedicated data-plane cap, so no plane was scheduled for it |
+| `Programmed` | `False` | `NoResources` | No dedicated data plane was scheduled for the Gateway: its namespace is at its dedicated data-plane cap, or the installation runs with dedicated data planes disabled |
 
 A Gateway whose `allowedListeners.namespaces.selector` does not parse refuses every ListenerSet. No Gateway condition reports it, because the Gateway's own listeners keep serving and the Gateway API defines no condition for it. The Gateway gets a Warning Event with reason `InvalidAllowedListeners` instead, and each ListenerSet reports `Accepted: False` with reason `NotAllowed`. Neither quotes the selector.
 
@@ -254,8 +255,4 @@ kubectl apply --filename https://github.com/kubernetes-sigs/gateway-api/releases
 
 ### Project CRDs
 
-Installed automatically by the Helm chart. For manual installation:
-
-```bash
-kubectl apply --filename charts/cloudflare-tunnel-gateway-controller/crds/
-```
+Installed automatically by the Helm chart on the first `helm install`. To install them by hand, or to update them on an upgrade, use the command in [CRD upgrades](../upgrading/index.md#crd-upgrades).

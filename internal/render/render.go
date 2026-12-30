@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -37,8 +38,8 @@ const tokenHashAnnotation = "cf.k8s.lex.la/tunnel-token-hash"
 
 // authTokenHashAnnotation carries a digest of the config-API bearer token on
 // the pod template so rotating an authTokenSecretRef rolls the pods (the proxy
-// reads its PROXY_AUTH_TOKEN_FILE once at start; without the roll it 401s
-// every push).
+// reads PROXY_AUTH_TOKEN, or with TokenFromFile its PROXY_AUTH_TOKEN_FILE, once
+// at start; without the roll it 401s every push).
 //
 //nolint:gosec // G101 false positive: this is an annotation KEY, not a credential
 const authTokenHashAnnotation = "cf.k8s.lex.la/auth-token-hash"
@@ -52,6 +53,10 @@ const nobodyUID int64 = 65534
 const (
 	defaultConfigAPIPort = 8081
 	proxyPort            = 8080
+
+	dnsPort             int32 = 53
+	tunnelAPIPort       int32 = 443
+	tunnelTransportPort int32 = 7844
 	// terminationGracePeriodSeconds = connector drain window (proxy default
 	// 30s) + 15s headroom so kubelet never SIGKILLs mid-drain.
 	terminationGracePeriodSeconds int64 = 45
@@ -94,28 +99,23 @@ const (
 	configTLSNameSuffix = "-config-tls"
 	configTLSVolumeName = "config-tls"
 	configTLSMountPath  = "/etc/cf-proxy/config-tls"
-	// The connector token is mounted as a file and named to the proxy via
-	// TUNNEL_TOKEN_FILE — never a secretKeyRef env, which would leave the
-	// token readable in /proc/<pid>/environ (MIR-1607). The Secret's
-	// (configurable) key is projected to the fixed tunnelTokenKey path, so
-	// the mounted file name does not move with the key.
+	// With Defaults.TokenFromFile the connector token is mounted as a file and
+	// named to the proxy via TUNNEL_TOKEN_FILE. The Secret's (configurable) key
+	// is projected to the fixed tunnelTokenKey path, so the mounted file name
+	// does not move with the key.
 	tunnelTokenVolumeName = "tunnel-token"
 	//nolint:gosec // G101 false positive: this is a mount PATH, not a credential
 	tunnelTokenMountPath = "/etc/cf-proxy/tunnel-token"
-	// The config-API bearer token is mounted as a file and named to the proxy
-	// via PROXY_AUTH_TOKEN_FILE — never a secretKeyRef env, for the same
+	// With Defaults.TokenFromFile the config-API bearer token is mounted the
+	// same way and named to the proxy via PROXY_AUTH_TOKEN_FILE, for the same
 	// /proc/<pid>/environ reason as the connector token (MIR-1692). The
-	// Secret's (configurable) key is projected to the fixed authTokenKey path,
-	// so the mounted file name does not move with the key.
+	// Secret's (configurable) key is projected to the fixed authTokenKey path.
 	authTokenVolumeName = "auth-token"
 	//nolint:gosec // G101 false positive: this is a mount PATH, not a credential
 	authTokenMountPath = "/etc/cf-proxy/auth-token"
 	// secretVolumeDefaultMode is the apiserver default, rendered explicitly so
 	// the full-spec apply converges.
 	secretVolumeDefaultMode int32 = 0o644
-	// proxyVolumeCapacity is the most volumes (and mounts) a rendered pod
-	// carries: tunnel-token, auth-token, and the optional config-tls leaf.
-	proxyVolumeCapacity = 3
 )
 
 // Defaults carries the controller-level rendering defaults (Helm-wired).
@@ -147,6 +147,12 @@ type Defaults struct {
 	// X-Original-Host header (--proxy-allow-x-original-host). It is an operator
 	// decision for test deployments; GatewayConfig has no such field.
 	AllowXOriginalHost bool
+	// TokenFromFile delivers the connector token as a mounted Secret file named
+	// by TUNNEL_TOKEN_FILE instead of a TUNNEL_TOKEN secretKeyRef env var
+	// (--proxy-token-from-file, the chart's proxy.tunnelTokenFromFile). Off by
+	// default: a proxy image from before TUNNEL_TOKEN_FILE existed sees no
+	// TUNNEL_TOKEN and starts without a tunnel.
+	TokenFromFile bool
 }
 
 // configAPIPort resolves a configured config-API port, zero or less meaning
@@ -180,6 +186,13 @@ type NetworkPolicyInput struct {
 	// running ahead of its chart gets. The reverse skew does not reach here: a
 	// chart passing the flag to an older image fails on an unknown flag.
 	ControllerPodSelector *metav1.LabelSelector
+	// RestrictEgress adds the shared proxy's restricted egress rule set.
+	// Callers must not set it with empty CloudflareIPRanges: the edge rule
+	// would then carry no peers, which NetworkPolicy reads as any
+	// destination.
+	RestrictEgress bool
+	// CloudflareIPRanges are the edge rule's peers under RestrictEgress.
+	CloudflareIPRanges []netip.Prefix
 }
 
 // Input is everything a render pass needs.
@@ -191,7 +204,7 @@ type Input struct {
 	// AuthToken is the resolved config-API bearer token (BYO override or the
 	// controller-generated one); only its hash is rendered, so a rotated
 	// authTokenSecretRef rolls the pods instead of stranding them on the old
-	// token (the mounted PROXY_AUTH_TOKEN_FILE is read once at start).
+	// token (the proxy reads it once at start, from env or mounted file).
 	AuthToken string
 	Defaults  Defaults
 	// ConfigTLSSecretName is the controller-issued config API leaf to mount.
@@ -384,9 +397,10 @@ func ProxyDeployment(input *Input) *appsv1.Deployment {
 
 	// Hash BOTH rotation-relevant tokens into the pod template so rotating
 	// either Secret produces a different template and rolls the pods. Both
-	// are read once at proxy start from their mounted files, so without this
-	// a rotated token would strand the running pod on the old value while
-	// the controller starts using the new one.
+	// are read once at proxy start (from an env var or, with TokenFromFile,
+	// their mounted files), so without this a rotated token
+	// would strand the running pod on the old value while the controller
+	// starts using the new one.
 	podAnnotations[tokenHashAnnotation] = hashToken(input.TunnelToken)
 	podAnnotations[authTokenHashAnnotation] = hashToken(input.AuthToken)
 
@@ -502,7 +516,7 @@ func probeScheme(input *Input) corev1.URIScheme {
 // authSecretRef resolves the config-API auth Secret name and key. Push auth
 // is ALWAYS wired — fail secure: without an explicit ref the
 // controller-generated Secret protects the config API (an unauthenticated
-// tenant config API would accept PUT /config from any pod that reaches it).
+// tenant plane would accept PUT /config from any pod that reaches it).
 func authSecretRef(input *Input) (string, string) {
 	if ref := input.Config.Spec.AuthTokenSecretRef; ref != nil {
 		return ref.Name, ref.KeyOr(authTokenKey)
@@ -511,65 +525,64 @@ func authSecretRef(input *Input) (string, string) {
 	return GeneratedAuthSecretName(input.Gateway), authTokenKey
 }
 
-// proxyVolumes renders the tunnel-token and auth-token Secret volumes plus,
-// when config API TLS is on, the serving-certificate volume. Only the token
-// keys are projected, so unrelated keys in the Secrets never land on the
-// pod's filesystem.
-func proxyVolumes(input *Input) []corev1.Volume {
-	authName, authKey := authSecretRef(input)
-
-	volumes := make([]corev1.Volume, 0, proxyVolumeCapacity)
-	volumes = append(volumes,
-		corev1.Volume{
-			Name: tunnelTokenVolumeName,
-			Secret: &corev1.SecretVolumeSource{
-				SecretName: input.Config.Spec.TunnelTokenSecretRef.Name,
-				Items: []corev1.KeyToPath{{
-					Key:  input.Config.Spec.TunnelTokenSecretRef.KeyOr(tunnelTokenKey),
-					Path: tunnelTokenKey,
-				}},
-				DefaultMode: new(secretVolumeDefaultMode),
-			},
-		},
-		corev1.Volume{
-			Name: authTokenVolumeName,
-			Secret: &corev1.SecretVolumeSource{
-				SecretName: authName,
-				Items: []corev1.KeyToPath{{
-					Key:  authKey,
-					Path: authTokenKey,
-				}},
-				DefaultMode: new(secretVolumeDefaultMode),
-			},
-		},
-	)
-
-	if input.ConfigTLSSecretName == "" {
-		return volumes
-	}
-
-	return append(volumes, corev1.Volume{
-		Name: configTLSVolumeName,
+// tokenFileVolume renders a Secret volume that projects only the token key to
+// the fixed path, so unrelated keys in the Secret never land on the pod's
+// filesystem.
+func tokenFileVolume(name, secretName, key, path string) corev1.Volume {
+	return corev1.Volume{
+		Name: name,
 		Secret: &corev1.SecretVolumeSource{
-			SecretName:  input.ConfigTLSSecretName,
+			SecretName:  secretName,
+			Items:       []corev1.KeyToPath{{Key: key, Path: path}},
 			DefaultMode: new(secretVolumeDefaultMode),
 		},
-	})
+	}
+}
+
+// proxyVolumes renders the serving-certificate volume when config API TLS is
+// on and, when the tokens are delivered as files, the tunnel-token and
+// auth-token Secret volumes.
+func proxyVolumes(input *Input) []corev1.Volume {
+	var volumes []corev1.Volume
+
+	if input.Defaults.TokenFromFile {
+		authName, authKey := authSecretRef(input)
+		volumes = append(volumes,
+			tokenFileVolume(tunnelTokenVolumeName, input.Config.Spec.TunnelTokenSecretRef.Name,
+				input.Config.Spec.TunnelTokenSecretRef.KeyOr(tunnelTokenKey), tunnelTokenKey),
+			tokenFileVolume(authTokenVolumeName, authName, authKey, authTokenKey),
+		)
+	}
+
+	if input.ConfigTLSSecretName != "" {
+		volumes = append(volumes, corev1.Volume{
+			Name: configTLSVolumeName,
+			Secret: &corev1.SecretVolumeSource{
+				SecretName:  input.ConfigTLSSecretName,
+				DefaultMode: new(secretVolumeDefaultMode),
+			},
+		})
+	}
+
+	return volumes
 }
 
 // proxyVolumeMounts mirrors proxyVolumes on the container side.
 func proxyVolumeMounts(input *Input) []corev1.VolumeMount {
-	mounts := make([]corev1.VolumeMount, 0, proxyVolumeCapacity)
-	mounts = append(mounts,
-		corev1.VolumeMount{Name: tunnelTokenVolumeName, MountPath: tunnelTokenMountPath, ReadOnly: true},
-		corev1.VolumeMount{Name: authTokenVolumeName, MountPath: authTokenMountPath, ReadOnly: true},
-	)
+	var mounts []corev1.VolumeMount
 
-	if input.ConfigTLSSecretName == "" {
-		return mounts
+	if input.Defaults.TokenFromFile {
+		mounts = append(mounts,
+			corev1.VolumeMount{Name: tunnelTokenVolumeName, MountPath: tunnelTokenMountPath, ReadOnly: true},
+			corev1.VolumeMount{Name: authTokenVolumeName, MountPath: authTokenMountPath, ReadOnly: true},
+		)
 	}
 
-	return append(mounts, corev1.VolumeMount{Name: configTLSVolumeName, MountPath: configTLSMountPath, ReadOnly: true})
+	if input.ConfigTLSSecretName != "" {
+		mounts = append(mounts, corev1.VolumeMount{Name: configTLSVolumeName, MountPath: configTLSMountPath, ReadOnly: true})
+	}
+
+	return mounts
 }
 
 func proxyImage(input *Input) string {
@@ -580,26 +593,57 @@ func proxyImage(input *Input) string {
 	return input.Defaults.ProxyImage
 }
 
-// proxyEnv points the proxy at its mounted connector-token file and wires the
-// optional knobs, exactly like the chart does for the shared proxy. Binary
+// tunnelTokenEnv delivers the connector token. By default it is a
+// TUNNEL_TOKEN secretKeyRef, which every proxy image understands. With
+// Defaults.TokenFromFile it is the mounted file proxyVolumes renders, named by
+// TUNNEL_TOKEN_FILE: an env token sits in /proc/<pid>/environ for the pod's
+// whole life and is routinely captured by crash dumps and debug tooling, but
+// an image from before TUNNEL_TOKEN_FILE sees neither variable and starts
+// without a tunnel, hence the opt-in.
+func tunnelTokenEnv(input *Input) corev1.EnvVar {
+	if input.Defaults.TokenFromFile {
+		return corev1.EnvVar{Name: "TUNNEL_TOKEN_FILE", Value: tunnelTokenMountPath + "/" + tunnelTokenKey}
+	}
+
+	return corev1.EnvVar{
+		Name: "TUNNEL_TOKEN",
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				Name: input.Config.Spec.TunnelTokenSecretRef.Name,
+				Key:  input.Config.Spec.TunnelTokenSecretRef.KeyOr(tunnelTokenKey),
+			},
+		},
+	}
+}
+
+// authTokenEnv delivers the config-API bearer token the same way
+// tunnelTokenEnv delivers the connector token: a PROXY_AUTH_TOKEN
+// secretKeyRef by default, the mounted file named by PROXY_AUTH_TOKEN_FILE
+// with Defaults.TokenFromFile (MIR-1692).
+func authTokenEnv(input *Input) corev1.EnvVar {
+	if input.Defaults.TokenFromFile {
+		return corev1.EnvVar{Name: "PROXY_AUTH_TOKEN_FILE", Value: authTokenMountPath + "/" + authTokenKey}
+	}
+
+	authName, authKey := authSecretRef(input)
+
+	return corev1.EnvVar{
+		Name: "PROXY_AUTH_TOKEN",
+		ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{
+				Name: authName,
+				Key:  authKey,
+			},
+		},
+	}
+}
+
+// proxyEnv wires the connector token, the config-API bearer token and the
+// optional knobs exactly like the chart does for the shared proxy. Binary
 // defaults (the proxy port, an unchanged config-API port, grace period,
 // metrics-on) are deliberately not rendered.
 func proxyEnv(input *Input) []corev1.EnvVar {
-	// Both tokens are mounted files (see proxyVolumes), never a secretKeyRef
-	// env: an env token sits in /proc/<pid>/environ for the pod's whole life
-	// and is routinely captured by crash dumps and debug tooling (the
-	// connector token since MIR-1607, the config-API bearer token since
-	// MIR-1692).
-	env := []corev1.EnvVar{
-		{
-			Name:  "TUNNEL_TOKEN_FILE",
-			Value: tunnelTokenMountPath + "/" + tunnelTokenKey,
-		},
-		{
-			Name:  "PROXY_AUTH_TOKEN_FILE",
-			Value: authTokenMountPath + "/" + authTokenKey,
-		},
-	}
+	env := []corev1.EnvVar{tunnelTokenEnv(input), authTokenEnv(input)}
 
 	if protocol := input.Defaults.TunnelProtocol; protocol != "" && protocol != "auto" {
 		env = append(env, corev1.EnvVar{Name: "PROXY_TUNNEL_PROTOCOL", Value: protocol})
@@ -734,15 +778,16 @@ func ConfigService(input *Input) *corev1.Service {
 	}
 }
 
-// ProxyNetworkPolicy renders an ingress-only NetworkPolicy locking the
-// per-Gateway proxy's config-API port to the config pusher — the
-// controller pod where the chart supplies its selector, its namespace
-// otherwise — plus an optional monitoring selector (for /metrics scrape).
-// The proxy port (8080) takes NO in-cluster ingress — traffic arrives through
-// the outbound tunnel, not an inbound connection. Egress is left open (the
-// proxy must reach arbitrary backends and the Cloudflare edge). PolicyTypes is
-// set explicitly so the apiserver never infers it and drifts the apply.
-func ProxyNetworkPolicy(input NetworkPolicyInput) *networkingv1.NetworkPolicy {
+// ProxyNetworkPolicy renders a NetworkPolicy locking the per-Gateway proxy's
+// config-API port to the config pusher — the controller pod where the chart
+// supplies its selector, its namespace otherwise — plus an optional
+// monitoring selector (for /metrics scrape). The proxy port (8080) takes NO
+// in-cluster ingress — traffic arrives through the outbound tunnel, not an
+// inbound connection. Egress is left open unless RestrictEgress is set, which
+// adds the same rules the chart's shared-proxy policy carries under
+// proxy.networkPolicy.egressRestricted. PolicyTypes is set explicitly so the
+// apiserver never infers it and drifts the apply.
+func ProxyNetworkPolicy(input *NetworkPolicyInput) *networkingv1.NetworkPolicy {
 	protocolTCP := corev1.ProtocolTCP
 	configPort := intstr.FromInt32(configAPIPort(input.ConfigAPIPort))
 
@@ -763,7 +808,7 @@ func ProxyNetworkPolicy(input NetworkPolicyInput) *networkingv1.NetworkPolicy {
 		})
 	}
 
-	return &networkingv1.NetworkPolicy{
+	netpol := &networkingv1.NetworkPolicy{
 		Name:        NetworkPolicyName(input.Gateway),
 		Namespace:   input.Gateway.Namespace,
 		Labels:      ResourceLabels(input.Gateway),
@@ -777,6 +822,49 @@ func ProxyNetworkPolicy(input NetworkPolicyInput) *networkingv1.NetworkPolicy {
 					Ports: []networkingv1.NetworkPolicyPort{{Protocol: &protocolTCP, Port: &configPort}},
 				},
 			},
+		},
+	}
+
+	if input.RestrictEgress {
+		netpol.Spec.PolicyTypes = append(netpol.Spec.PolicyTypes, networkingv1.PolicyTypeEgress)
+		netpol.Spec.Egress = restrictedEgress(input.CloudflareIPRanges)
+	}
+
+	return netpol
+}
+
+// restrictedEgress mirrors the egress rules of the chart's
+// networkpolicy-proxy.yaml; TestProxyNetworkPolicyEgressMatchesChart keeps the
+// ports and protocols of the two in step.
+func restrictedEgress(cloudflareRanges []netip.Prefix) []networkingv1.NetworkPolicyEgressRule {
+	port := func(protocol corev1.Protocol, number int32) networkingv1.NetworkPolicyPort {
+		value := intstr.FromInt32(number)
+
+		return networkingv1.NetworkPolicyPort{Protocol: &protocol, Port: &value}
+	}
+
+	edge := make([]networkingv1.NetworkPolicyPeer, 0, len(cloudflareRanges))
+	for _, prefix := range cloudflareRanges {
+		edge = append(edge, networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: prefix.String()}})
+	}
+
+	protocolTCP := corev1.ProtocolTCP
+
+	return []networkingv1.NetworkPolicyEgressRule{
+		{Ports: []networkingv1.NetworkPolicyPort{port(corev1.ProtocolUDP, dnsPort), port(corev1.ProtocolTCP, dnsPort)}},
+		{
+			To: edge,
+			Ports: []networkingv1.NetworkPolicyPort{
+				port(corev1.ProtocolTCP, tunnelAPIPort),
+				port(corev1.ProtocolTCP, tunnelTransportPort),
+				port(corev1.ProtocolUDP, tunnelTransportPort),
+			},
+		},
+		// Any port in any namespace: a route may name a backend Service
+		// anywhere, subject to ReferenceGrant.
+		{
+			To:    []networkingv1.NetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{}}},
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &protocolTCP}},
 		},
 	}
 }

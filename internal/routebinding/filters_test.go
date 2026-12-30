@@ -2,6 +2,7 @@ package routebinding
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -53,8 +54,11 @@ func TestUnsupportedListenerFilter(t *testing.T) {
 		{name: "GRPC protocol", unsupported: true, filters: with(func(auth *gatewayv1.HTTPExternalAuthFilter) {
 			auth.ExternalAuthProtocol = gatewayv1.HTTPRouteExternalAuthGRPCProtocol
 		})},
-		{name: "forwarded body", unsupported: true, filters: with(func(auth *gatewayv1.HTTPExternalAuthFilter) {
-			auth.ForwardBody = &gatewayv1.ForwardBodyConfig{MaxSize: 1024}
+		{name: "forwarded body at the limit", filters: with(func(auth *gatewayv1.HTTPExternalAuthFilter) {
+			auth.ForwardBody = &gatewayv1.ForwardBodyConfig{MaxSize: MaxExternalAuthForwardBody}
+		})},
+		{name: "forwarded body over the limit", unsupported: true, filters: with(func(auth *gatewayv1.HTTPExternalAuthFilter) {
+			auth.ForwardBody = &gatewayv1.ForwardBodyConfig{MaxSize: MaxExternalAuthForwardBody + 1}
 		})},
 		{name: "backendRef kind not Service", unsupported: true, filters: with(func(auth *gatewayv1.HTTPExternalAuthFilter) {
 			auth.BackendRef.Kind = new(gatewayv1.Kind("ServiceImport"))
@@ -247,5 +251,69 @@ func TestValidateBinding_ClaimsDecideOverStatus(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.accepted, result.Accepted)
 		})
+	}
+}
+
+// TestUnsupportedExternalAuth_ControlResponseHeaders pins the HTTPAuthConfig
+// rule that configuration listing a control header in allowedResponseHeaders
+// is rejected, whatever the case of the name.
+func TestUnsupportedExternalAuth_ControlResponseHeaders(t *testing.T) {
+	t.Parallel()
+
+	withResponseHeaders := func(names ...string) *gatewayv1.HTTPExternalAuthFilter {
+		auth := servableAuth()
+		auth.HTTPAuthConfig = &gatewayv1.HTTPAuthConfig{AllowedResponseHeaders: names}
+
+		return auth
+	}
+
+	for _, name := range []string{
+		"Content-Length", "transfer-encoding", "TE", "te", "CONNECTION", "Keep-Alive", "upgrade",
+		"Proxy-Connection", "trailer", "HTTP2-Settings", "expect", "Host", "authority", ":authority",
+		":AUTHORITY", "Proxy-Authenticate", "proxy-authorization",
+	} {
+		t.Run("rejects "+name, func(t *testing.T) {
+			t.Parallel()
+
+			refusal := UnsupportedExternalAuth(withResponseHeaders("X-User", name))
+			require.NotNil(t, refusal)
+			assert.Equal(t, ExternalAuthRefusalAccepted, refusal.Target)
+			assert.Equal(t, gatewayv1.RouteReasonUnsupportedValue, refusal.Reason)
+			assert.Contains(t, refusal.Detail, name)
+			assert.NotEmpty(t, UnsupportedListenerFilter(authFilters(withResponseHeaders(name))))
+		})
+	}
+
+	for _, names := range [][]string{nil, {}, {"X-User", "X-Auth-Groups"}, {"Authorization"}, {"Hostname"}, {"Content-Type"}} {
+		t.Run("accepts "+strings.Join(names, ","), func(t *testing.T) {
+			t.Parallel()
+
+			assert.Nil(t, UnsupportedExternalAuth(withResponseHeaders(names...)))
+		})
+	}
+}
+
+// TestUnsupportedExternalAuth_ForwardBodyLimit pins that a forwarded body is
+// accepted up to the proxy's buffer and refused, naming that buffer, above it.
+func TestUnsupportedExternalAuth_ForwardBodyLimit(t *testing.T) {
+	t.Parallel()
+
+	withMaxSize := func(size int32) *gatewayv1.HTTPExternalAuthFilter {
+		auth := servableAuth()
+		auth.ForwardBody = &gatewayv1.ForwardBodyConfig{MaxSize: size}
+
+		return auth
+	}
+
+	for _, size := range []int32{0, 1, 1024, 65536} {
+		assert.Nil(t, UnsupportedExternalAuth(withMaxSize(size)), size)
+	}
+
+	for _, size := range []int32{65537, 1 << 30} {
+		refusal := UnsupportedExternalAuth(withMaxSize(size))
+		require.NotNil(t, refusal, size)
+		assert.Equal(t, ExternalAuthRefusalAccepted, refusal.Target)
+		assert.Equal(t, gatewayv1.RouteReasonUnsupportedValue, refusal.Reason)
+		assert.Contains(t, refusal.Detail, "65536")
 	}
 }

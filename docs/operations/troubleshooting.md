@@ -30,7 +30,7 @@ kubectl get httproute --all-namespaces
 1. Empty `tunnelID`:
 
     ```text
-    Error: execution error at (...gatewayclassconfig.yaml:20:16): gatewayClassConfig.tunnelID is required
+    Error: execution error at (...gatewayclassconfig.yaml:...): gatewayClassConfig.tunnelID is required
     ```
 
     **Solution**: Provide a valid Tunnel ID from Cloudflare Zero Trust Dashboard
@@ -43,7 +43,13 @@ kubectl get httproute --all-namespaces
 
     **Solution**: Use a valid UUID from the Cloudflare Zero Trust Dashboard (format: `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` with lowercase hex digits a-f and 0-9 only)
 
-3. Missing API credentials: `gatewayClassConfig.cloudflareCredentialsSecretRef.name` is optional. Left empty, the rendered GatewayClassConfig has no credentials ref and the controller runs in [no-API mode](../configuration/gatewayclassconfig.md#no-api-mode) — routing works, but the Cloudflare dashboard's ingress document is not maintained. If you expected the dashboard to follow your routes, set the value to the name of a Secret containing an `api-token` key.
+3. Missing API credentials:
+
+    ```text
+    Error: execution error at (...gatewayclassconfig.yaml:...): gatewayClassConfig.cloudflareCredentialsSecretRef.name is required (or set gatewayClassConfig.noAPIMode=true to run without Cloudflare API credentials)
+    ```
+
+    **Solution**: Set `gatewayClassConfig.cloudflareCredentialsSecretRef.name` to the name of a Secret containing an `api-token` key. To run without Cloudflare API credentials on purpose, set `gatewayClassConfig.noAPIMode: true` instead and leave the reference empty (see [no-API mode](../configuration/gatewayclassconfig.md#no-api-mode)); setting both fails the render.
 
 4. Missing proxy tunnel token:
 
@@ -115,10 +121,10 @@ kubectl logs --namespace cloudflare-tunnel-system \
 ```
 
 ```text
-{"time":"...","level":"ERROR","msg":"refusing to start with a broken config-API auth configuration","error":"PROXY_AUTH_TOKEN is set but empty: /etc/cf-proxy/auth-token/auth-token holds no token"}
+{"time":"...","level":"ERROR","msg":"refusing to start with a broken config-API auth configuration","error":"PROXY_AUTH_TOKEN is set but empty"}
 ```
 
-(The chart delivers the token as a mounted Secret file read via `PROXY_AUTH_TOKEN_FILE`, so the error names the file; a hand-written Deployment wiring the direct-value `PROXY_AUTH_TOKEN` env gets the same refusal without the path.)
+(With `proxy.tunnelTokenFromFile` the chart delivers the token as a mounted Secret file read via `PROXY_AUTH_TOKEN_FILE`, and the error names the file: `PROXY_AUTH_TOKEN is set but empty: /etc/cf-proxy/auth-token/auth-token holds no token`.)
 
 **Cause**: a Secret already exists at the name the controller expects for the shared proxy's config-API bearer token, but its `auth-token` key is missing or empty. Most often this is a hand-created Secret with a typo'd key name. The controller resolves this token once at startup, before wiring any reconciler, and fails closed rather than start with an unusable token: the config API must never be left unauthenticated. Unlike a broken per-Gateway auth Secret, which only stops that one Gateway's data plane, this stops the controller process entirely, because the resolution happens before any Gateway is reconciled.
 
@@ -151,7 +157,7 @@ The proxy exits immediately in tunnel mode with:
 {"time":"...","level":"ERROR","msg":"refusing to start with a broken config-API auth configuration","error":"neither PROXY_AUTH_TOKEN_FILE nor PROXY_AUTH_TOKEN is set: the config API would accept an unauthenticated routing table. Set a token, or set PROXY_ALLOW_UNAUTHENTICATED_CONFIG_API=1 (or =true) to run without one"}
 ```
 
-The config API listens on every interface and one successful `PUT /config` replaces the whole routing table, so tunnel mode will not start without a Bearer token. Chart installs never see this: the chart mounts the auth Secret and wires `PROXY_AUTH_TOKEN_FILE` unconditionally, and the controller generates a token when you do not supply one. It reaches you on a hand-written proxy Deployment.
+The config API listens on every interface and one successful `PUT /config` replaces the whole routing table, so tunnel mode will not start without a Bearer token. Chart installs never see this: the chart always wires the auth Secret (as `PROXY_AUTH_TOKEN`, or as `PROXY_AUTH_TOKEN_FILE` with `proxy.tunnelTokenFromFile`), and the controller generates a token when you do not supply one. It reaches you on a hand-written proxy Deployment.
 
 Wire a token, or set `PROXY_ALLOW_UNAUTHENTICATED_CONFIG_API=1` if the config API is reachable only over a path you already control. The acknowledgement is read as `1` or `true`; any other spelling is treated as unset, and the message above is what you get.
 
@@ -162,7 +168,8 @@ A token that is wired but resolves to nothing — an empty `PROXY_AUTH_TOKEN`, o
 **Symptoms**:
 
 - A proxy pod is `Running` but `0/1 Ready` for longer than expected after a restart or node reboot, with a low or zero `RESTARTS` count in `kubectl get pods` — this is the tell that distinguishes the new behavior from the old crash loop an operator might be expecting
-- Logs repeat `tunnel bootstrap dial failed, retrying`, one line per attempt, or `tunnel bootstrap: the edge rejected this connector's registration, retrying; check the tunnel token and that the tunnel still exists` when the Cloudflare edge answered the registration with a refusal
+- Logs repeat `tunnel bootstrap dial failed, retrying`, one line per attempt, or `tunnel bootstrap: the edge rejected this connector's registration, retrying; check the tunnel token and that the tunnel still exists` when the Cloudflare edge answered the registration with a refusal, or `tunnel bootstrap: the tunnel is at its connection limit, retrying` when the edge refused the registration because the tunnel has reached its connection limit
+- Logs repeat cloudflared's own `Bootstrap request failed; retrying`, with no `tunnel bootstrap` line from the proxy
 
 **Cause**: this is expected, not a bug. The proxy retries the tunnel's bootstrap dial instead of exiting on a transient failure — cluster DNS not yet reachable while the CNI is still wiring pods up after a reboot, or the Cloudflare edge briefly unreachable. Each retry waits a random duration between 0 and an exponentially growing cap (2s up to 30s, jittered so that replicas which failed at the same instant do not all retry in lockstep), so the logged `backoff` value moves around rather than climbing in a straight line. `/readyz` stays false for the whole retry window; the pod does not crash-loop.
 
@@ -177,7 +184,29 @@ kubectl logs --namespace cloudflare-tunnel-system \
 
 - A DNS/dial/edge-unreachable error clears on its own once connectivity is restored — no action needed.
 - `the edge rejected this connector's registration` means the edge answered the registration with a refusal, which is what a revoked token, a deleted tunnel or a wrong secret produces. A registration that timed out or lost its connection logs the generic line instead. The pod keeps retrying rather than exiting, because cloudflared treats an Unauthorized rejection as possibly transient: a tunnel created moments ago can be refused until it propagates across the edge, and that case clears on its own. If the line keeps repeating, check that the tunnel still exists in the Cloudflare Zero Trust Dashboard, then regenerate the connector token and update `proxy.tunnelTokenSecretRef`.
+- `the tunnel is at its connection limit` means the token is valid but the tunnel has reached the connection limit Cloudflare sets for one tunnel. Every proxy replica is a connector that opens several connections, and so is any other `cloudflared` running with the same token. The pod retries until connections free up; to clear it, lower `proxy.replicas` or stop the extra connectors.
+- `Bootstrap request failed; retrying` comes from cloudflared itself. When Cloudflare has enabled tunnel bootstrap for the account, cloudflared asks the Cloudflare Tunnel API at `api.cftunnel.com` (`api.fed.cftunnel.com` for a FedRAMP tunnel) for the edge's root certificates and server names before its first connection. It retries without a limit on its own schedule, with waits that grow to about half a minute and no `attempt` or `backoff` field. Its `error` field tells the cases apart: a `fetch` or `read` error means the pod cannot reach the API over HTTPS, so allow egress to that host on 443; `returned HTTP 401` or `403` means the API refused the token, which needs the same checks as a rejected registration above; any other status, or `bootstrap identity does not match tunnel`, is an answer from Cloudflare's side; a `decode`, `parse` or `missing ... SNI` error means something answered that is not the Tunnel API, such as a TLS-inspecting proxy that returns its own page, or the API answered incompletely. With `proxy.networkPolicy.egressRestricted`, the chart's rule covers `api.cftunnel.com`, but the IPv6 addresses of `api.fed.cftunnel.com` lie outside the ranges Cloudflare publishes, so a FedRAMP tunnel on IPv6 needs a NetworkPolicy of your own that admits them.
 - A malformed token (fails to decode) makes the pod exit immediately instead of retrying.
+
+### Proxy Pod Ready but Running on Fewer Tunnel Connections
+
+**Symptoms**:
+
+- A proxy pod is `Ready` and serving, but `cloudflared_tunnel_ha_connections` on its `/metrics` reads less than 4
+- The pod's logs carry `Connection terminated` with a `RateLimitExceeded: tunnel connection limit exceeded` error, and no later `Registered tunnel connection` for the same `connIndex`
+
+The gauge alone is not the symptom: it also dips below 4 for a moment while an ordinary reconnect waits out its backoff. Look for the log line as well.
+
+**Cause**: each proxy pod opens 4 connections to the Cloudflare edge. When the edge refuses one of them because the tunnel has reached its connection limit, cloudflared stops that connection and does not try it again. This happens when a pod starts in a tunnel that is close to the limit: its first connection registers, so the pod turns `Ready`, and the edge refuses the rest. It also happens when a running pod loses a connection and the edge refuses the reconnect. The pod keeps serving on its remaining connections. If all of them end this way, the proxy exits and Kubernetes restarts it.
+
+**Solution**: free connections on the tunnel by lowering `proxy.replicas` or stopping other connectors that use the same token, then restart the affected pods so they open all 4 connections again:
+
+```bash
+kubectl rollout restart deployment/cloudflare-tunnel-gateway-controller-proxy \
+  --namespace cloudflare-tunnel-system
+```
+
+For a Gateway with its own data plane, lower `replicas` or `autoscaling.maxReplicas` in its `GatewayConfig` instead, and restart the Deployment `cf-proxy-<gateway-name>` in the Gateway's namespace.
 
 ### Proxy Pod Restarting Without a Config
 
@@ -188,7 +217,7 @@ kubectl logs --namespace cloudflare-tunnel-system \
 
 **Cause**: in tunnel mode the proxy registers with the Cloudflare edge only after the controller has pushed it a config, because the edge sends traffic to every registered connector and one without a routing table would answer every request with a 404. When no push arrives within two minutes the proxy exits rather than wait forever, and kubelet restarts it. Something is stopping the controller's push: the controller is not running or has not been elected leader, or its pushes to this pod fail. For a Service that sets `publishNotReadyAddresses: true`, as the chart's does, a pod that cluster DNS does not return yet is usually not a cause on its own: the controller compares the addresses its replay reached with the proxy EndpointSlice and retries every ten seconds until DNS returns the pod. The check covers every EndpointSlice of the Service in the same address family, so a Service split over several slices is checked as a whole. A `--proxy-endpoints` Service without that setting is a cause: DNS never returns a pod that is not Ready yet, and a joining proxy is not Ready until it has its first config, so no push ever reaches it.
 
-**Diagnosis**: check the controller's logs for `failed to push config to endpoint` and `failed to resync config to endpoint` lines naming this pod's IP; the error text says whether the push was refused (auth token, config-API TLS) or never connected (for example, a NetworkPolicy blocks it). A repeated `proxy config replay missed pods DNS did not return yet` line naming this pod's IP means cluster DNS still does not return the pod. A `no successfully pushed config to resync` warning names a data plane that no replica has accepted a config from, which a replay skips. It shows when the controller replays to every plane because a proxy EndpointSlice was deleted or could not be attributed to one plane, or for a plane whose Service's EndpointSlices list no pod to configure. A repeated `no proxy pod of the partition has taken its config yet` warning means no pod of that data plane has taken its first config yet; the `failed to push config to endpoint` lines next to it say why. A `proxy config push superseded by a newer concurrent push` info line is not a failure: the pod normally already holds a newer config, and the controller re-runs the sync within seconds to confirm it. The third superseded push in a row for one data plane is logged as an error instead, naming another controller process pushing to the same proxies as the likely cause. A Service without `publishNotReadyAddresses: true` produces neither a push error nor a `missed pods` line for the pod: the sign is a `Ready=false` address for it in the proxy EndpointSlice and no controller log line naming its IP at all.
+**Diagnosis**: check the controller's logs for `failed to push config to endpoint` and `failed to resync config to endpoint` lines naming this pod's IP; the error text says whether the push was refused (auth token, config-API TLS) or never connected (for example, a NetworkPolicy blocks it). A repeated `proxy config replay missed pods DNS did not return yet` line naming this pod's IP means cluster DNS still does not return the pod. A `no successfully pushed config to resync` warning names a data plane that no replica has accepted a config from, which a replay skips. It shows when the controller replays to every plane because a proxy EndpointSlice was deleted or could not be attributed to one plane, or for a plane whose Service's EndpointSlices list no pod to configure. A repeated `no proxy pod of the partition has taken its config yet` warning means no pod of that data plane has taken its first config yet; the `failed to push config to endpoint` lines next to it say why. A `proxy config push superseded by a newer concurrent push` info line is not a failure: the pod normally already holds a newer config, and the controller re-runs the sync within seconds to confirm it. The third superseded push in a row for one data plane is logged as an error instead, naming another controller process pushing to the same proxies as the likely cause. The info line `a proxy replica holds a config newer than the one cached for replay; running a route sync` means a replay was refused by a pod holding a config the controller had not cached, for example one another controller process pushed during a rollout; the route sync it starts gives every pod of the data plane a newer config, and the `failed to resync config to endpoint` lines just before it are not repeated once the sync lands. A Service without `publishNotReadyAddresses: true` produces neither a push error nor a `missed pods` line for the pod: the sign is a `Ready=false` address for it in the proxy EndpointSlice and no controller log line naming its IP at all.
 
 ```bash
 kubectl logs --namespace cloudflare-tunnel-system \
@@ -283,6 +312,18 @@ curl --head https://api.cloudflare.com
 ```
 
 With `networkPolicy.enabled: true` the controller admits only the sources listed in `networkPolicy.ingress.from` to its metrics and health ports, so the first two requests from a debug pod fail unless the pod matches one of them. An empty list admits no in-cluster source.
+
+### `PerGatewayEgressUnrestricted` Event on a GatewayClass
+
+**Symptoms**: a Warning Event with reason `PerGatewayEgressUnrestricted` on a GatewayClass, and a controller log line at `warn` that names the class.
+
+**Cause**: the shared proxy runs with `proxy.networkPolicy.egressRestricted` and `proxy.networkPolicy.enabled` on, but the class's GatewayClassConfig leaves `restrictPerGatewayEgress` off, so its dedicated data planes have open egress. The two are separate switches.
+
+**Solution**: to restrict those planes too, set `restrictPerGatewayEgress: true`; see [Restricting egress](../guides/per-gateway-isolation.md#restricting-egress). If the planes are meant to stay open, ignore it: the signal is advisory and comes once per class per controller start.
+
+```bash
+kubectl describe gatewayclass <class-name>
+```
 
 ### DNS Resolution Issues
 

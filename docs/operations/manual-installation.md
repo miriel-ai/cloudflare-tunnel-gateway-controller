@@ -7,16 +7,25 @@
 ## Prerequisites
 
 - Kubernetes cluster with kubectl configured
-- Gateway API CRDs installed
 - Cloudflare account with a pre-created tunnel
+- `git`, to clone the manifests at the release tag
 
 ## Installation Steps
 
-### 1. Install Gateway API CRDs
+### 1. Install the CRDs
+
+Every command on this page that fetches from this repository uses the release you install. Replace `vX.Y.Z` with its git tag, which is the release version **with a `v` in front**: release `6.2.1` is the tag `v6.2.1`, listed on the [releases page](https://github.com/lexfrei/cloudflare-tunnel-gateway-controller/releases). Without the `v`, the CRD URLs below return `404 Not Found` and the `git clone` in step 4 fails with `Remote branch ... not found`.
 
 ```bash
+VERSION=vX.Y.Z
 kubectl apply --filename https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.1/standard-install.yaml
+kubectl apply \
+  --filename "https://raw.githubusercontent.com/lexfrei/cloudflare-tunnel-gateway-controller/${VERSION}/charts/cloudflare-tunnel-gateway-controller/crds/cf.k8s.lex.la_gatewayclassconfigs.yaml" \
+  --filename "https://raw.githubusercontent.com/lexfrei/cloudflare-tunnel-gateway-controller/${VERSION}/charts/cloudflare-tunnel-gateway-controller/crds/cf.k8s.lex.la_gatewayconfigs.yaml" \
+  --filename "https://raw.githubusercontent.com/lexfrei/cloudflare-tunnel-gateway-controller/${VERSION}/charts/cloudflare-tunnel-gateway-controller/crds/cf.k8s.lex.la_externalbackends.yaml"
 ```
+
+The project CRDs ship with the Helm chart, not under `deploy/`, so this is their only source on this page.
 
 ### 2. Create Namespace
 
@@ -40,12 +49,19 @@ kubectl create secret generic cloudflare-tunnel-token \
 
 ### 4. Deploy the Controller
 
-`deploy/controller/deployment.yaml` names a controller image and, in the `--proxy-image` flag, a proxy image. Set both tags to the release you are installing before applying. An image tag is the release version without its leading `v`: release `v3.5.0` publishes tag `3.5.0`, and a `v`-prefixed tag fails with `ImagePullBackOff`.
+The manifests come from a clone of the repository at the release tag. A plain `git clone` checks out `master`, whose manifests can be ahead of any release.
+
+`deploy/controller/deployment.yaml` names a controller image and, in the `--proxy-image` flag, a proxy image, both with the tag `<IMAGE_TAG>`, which is not a valid image reference: applied unchanged, the controller pod stays in `InvalidImageName`. Set both tags to the release you are installing before applying; the `sed` line below does it, and also replaces the numeric tag that earlier releases carry there. An image tag is the release version without its leading `v`: tag `v6.2.1` publishes image tag `6.2.1`, and a `v`-prefixed image tag fails with `ImagePullBackOff`.
 
 ```bash
+git clone --branch "${VERSION}" --depth 1 https://github.com/lexfrei/cloudflare-tunnel-gateway-controller.git
+cd cloudflare-tunnel-gateway-controller
+sed -i.bak -E "s#(ghcr\.io/lexfrei/cloudflare-tunnel-gateway-controller(-proxy)?):(<IMAGE_TAG>|[0-9.]+)#\1:${VERSION#v}#" deploy/controller/deployment.yaml
 kubectl apply --filename deploy/rbac/
 kubectl apply --filename deploy/controller/
 ```
+
+The Deployment runs one replica with `--leader-elect=true` and rolls without a surge pod, so a rollout scales the old controller away before it adds the new one. The lease is `cloudflare-tunnel-gateway-controller-leader` in the controller's namespace; `--leader-election-name` and `--leader-election-namespace` change it, see [Leader Election](../configuration/controller.md#leader-election). With leader election on the replica count can rise.
 
 !!! danger "Manual manifests ship the controller only — the L7 proxy is not included"
 
@@ -70,14 +86,16 @@ deploy/
 ├── rbac/
 │   ├── service_account.yaml
 │   ├── role.yaml
-│   └── role_binding.yaml
+│   ├── role_binding.yaml
+│   └── role_leases.yaml
 ├── controller/
 │   └── deployment.yaml
 └── samples/
     ├── secrets.yaml
     ├── gatewayclassconfig.yaml
     ├── gatewayclass.yaml
-    └── gateway.yaml
+    ├── gateway.yaml
+    └── httproute.yaml
 ```
 
 ## Sample GatewayClassConfig
@@ -94,7 +112,7 @@ spec:
   # accountId: "1234567890abcdef"  # Optional, auto-detected
 ```
 
-The tunnel token is passed to the L7 proxy pod as the `TUNNEL_TOKEN` environment variable. In the Helm chart this is wired via `proxy.tunnelTokenSecretRef`; for a manual proxy deployment, expose the `cloudflare-tunnel-token` Secret to the proxy container the same way. The token is not part of the GatewayClassConfig CRD spec.
+The tunnel token is passed to the L7 proxy pod as the `TUNNEL_TOKEN` environment variable. In the Helm chart this is wired via `proxy.tunnelTokenSecretRef`; for a manual proxy deployment, expose the `cloudflare-tunnel-token` Secret to the proxy container the same way. To keep the token out of `/proc/<pid>/environ` and environment captures instead, mount the Secret into the proxy container and point `TUNNEL_TOKEN_FILE` at the key's file (the proxy accepts either variable, but not both; the file form needs a proxy image that supports `TUNNEL_TOKEN_FILE`, and the chart does the same with `proxy.tunnelTokenFromFile`). The token is not part of the GatewayClassConfig CRD spec.
 
 ## Sample GatewayClass
 
@@ -135,9 +153,24 @@ spec:
 
 When upgrading manually, apply manifests in order:
 
-1. Update CRDs (if changed)
+1. Update the CRDs
 2. Update RBAC resources
 3. Update controller deployment, after setting both image tags in `deploy/controller/deployment.yaml` to the new release
+
+Run this with `VERSION` set to the new tag as in [step 1](#1-install-the-crds). It starts from a fresh clone at that tag, made next to the old one rather than inside it: an older clone still holds the previous release's RBAC and Deployment.
+
+```bash
+cd ..
+git clone --branch "${VERSION}" --depth 1 https://github.com/lexfrei/cloudflare-tunnel-gateway-controller.git cloudflare-tunnel-gateway-controller-${VERSION}
+cd cloudflare-tunnel-gateway-controller-${VERSION}
+kubectl apply \
+  --filename "https://raw.githubusercontent.com/lexfrei/cloudflare-tunnel-gateway-controller/${VERSION}/charts/cloudflare-tunnel-gateway-controller/crds/cf.k8s.lex.la_gatewayclassconfigs.yaml" \
+  --filename "https://raw.githubusercontent.com/lexfrei/cloudflare-tunnel-gateway-controller/${VERSION}/charts/cloudflare-tunnel-gateway-controller/crds/cf.k8s.lex.la_gatewayconfigs.yaml" \
+  --filename "https://raw.githubusercontent.com/lexfrei/cloudflare-tunnel-gateway-controller/${VERSION}/charts/cloudflare-tunnel-gateway-controller/crds/cf.k8s.lex.la_externalbackends.yaml"
+sed -i.bak -E "s#(ghcr\.io/lexfrei/cloudflare-tunnel-gateway-controller(-proxy)?):(<IMAGE_TAG>|[0-9.]+)#\1:${VERSION#v}#" deploy/controller/deployment.yaml
+```
+
+The fresh clone does not have your edits under `deploy/`, such as the `--proxy-endpoints` URL of your proxy, the config API TLS flags in `deploy/controller/deployment.yaml`, or the `update` grant on the serving-certificate Secret in `deploy/rbac/role.yaml`. `git -C <old clone> diff` lists them, along with the image-tag lines the `sed` above already set, which you skip. Carry the rest over now: applying the files without them puts the shipped defaults back, the controller stops reaching your proxy, and a removed grant fails only later, at certificate renewal. Then apply:
 
 ```bash
 kubectl apply --filename deploy/rbac/
@@ -155,11 +188,17 @@ kubectl delete --filename deploy/rbac/
 kubectl delete namespace cloudflare-tunnel-system
 ```
 
+This leaves the three project CRDs installed. Deleting a CRD deletes every object of its kind, so remove them only when no `GatewayClassConfig`, `GatewayConfig` or `ExternalBackend` is left that you want to keep, from the clone:
+
+```bash
+kubectl delete --filename charts/cloudflare-tunnel-gateway-controller/crds/
+```
+
 ## Comparison with Helm
 
 | Aspect | Helm | Manual |
 |--------|------|--------|
-| CRD management | Automatic | Manual |
+| CRD management | Installed on first install, applied by hand on upgrade | Manual |
 | RBAC setup | Automatic | Manual |
 | Upgrades | `helm upgrade` | `kubectl apply` |
 | Rollback | `helm rollback` | Manual |

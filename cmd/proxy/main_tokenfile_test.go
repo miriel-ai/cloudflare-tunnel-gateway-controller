@@ -94,4 +94,7 @@ func TestResolveTunnelToken_FileWithEmptyContentIsBrokenConfig(t *testing.T) {
 	_, err := resolveTunnelToken()
 	require.Error(t, err, "an empty token file must not silently select standalone mode")
 	assert.ErrorIs(t, err, errTunnelTokenEmpty)
+	// TUNNEL_TOKEN is not set in this case; the message must not claim it is.
+	assert.NotContains(t, err.Error(), "TUNNEL_TOKEN is set")
+	assert.Contains(t, err.Error(), "TUNNEL_TOKEN_FILE")
 }

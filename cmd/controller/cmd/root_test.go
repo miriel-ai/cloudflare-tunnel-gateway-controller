@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
@@ -68,6 +69,29 @@ func TestSetupTracing_Enabled(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("tracing shutdown did not return within 10s")
 	}
+}
+
+// A manager that stopped on an error may still have reconciles running,
+// and once its lease is lost another replica may already lead: the
+// process must exit at once rather than wait out the tracing flush.
+func TestRunThenFlush_SkipsTheFlushWhenTheRunFails(t *testing.T) {
+	t.Parallel()
+
+	flushed := false
+	err := runThenFlush(func() error { return errors.New("leader election lost") }, func() { flushed = true })
+
+	require.Error(t, err)
+	assert.False(t, flushed)
+}
+
+func TestRunThenFlush_FlushesAfterACleanRun(t *testing.T) {
+	t.Parallel()
+
+	flushed := false
+	err := runThenFlush(func() error { return nil }, func() { flushed = true })
+
+	require.NoError(t, err)
+	assert.True(t, flushed)
 }
 
 func TestSetVersion(t *testing.T) {
@@ -287,6 +311,117 @@ func TestRootCmd_Flags(t *testing.T) {
 	assert.Equal(t, "8081", flag.DefValue)
 }
 
+// TestRootCmd_ProxyTokenFromFile pins that handing the proxy its connector
+// token as a file is off unless asked for, and that the flag reaches the
+// controller config the per-Gateway renderer reads.
+func TestRootCmd_ProxyTokenFromFile(t *testing.T) {
+	flag := rootCmd.Flags().Lookup("proxy-token-from-file")
+	require.NotNil(t, flag)
+	assert.Equal(t, "false", flag.DefValue)
+
+	tests := []struct {
+		name  string
+		value any
+		want  bool
+	}{
+		{name: "unset is off", value: nil, want: false},
+		{name: "true opts in", value: true, want: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+
+			if tt.value != nil {
+				viper.Set("proxy-token-from-file", tt.value)
+			}
+
+			cfg := controllerConfig(discardLogger(), false)
+			assert.Equal(t, tt.want, cfg.ProxyTokenFromFile)
+		})
+	}
+}
+
+// TestControllerConfig_DataPlaneScope pins how the per-Gateway data-plane
+// switch, the Secret cache scope and the proxy Deployment name reach the
+// controller config. The switch is stored inverted (Disable...), so a flipped
+// negation or a lost default would silently turn dedicated planes off for
+// everyone, or on for installs whose RBAC cannot serve them.
+func TestControllerConfig_DataPlaneScope(t *testing.T) {
+	flag := rootCmd.Flags().Lookup("per-gateway-data-planes")
+	require.NotNil(t, flag)
+	assert.Equal(t, "true", flag.DefValue)
+
+	tests := []struct {
+		name         string
+		set          map[string]any
+		flags        map[string]string
+		wantDisabled bool
+		wantSecretNS []string
+		wantName     string
+	}{
+		{name: "nothing set leaves planes on", set: nil, wantDisabled: false},
+		{name: "false disables planes", set: map[string]any{"per-gateway-data-planes": false}, wantDisabled: true},
+		{
+			name:         "secret namespaces split on commas",
+			flags:        map[string]string{"secret-namespaces": "a,b"},
+			wantSecretNS: []string{"a", "b"},
+		},
+		{
+			name:     "proxy deployment name passes through",
+			flags:    map[string]string{"proxy-deployment-name": "release-proxy"},
+			wantName: "release-proxy",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			viper.Reset()
+			t.Cleanup(viper.Reset)
+			initConfig()
+
+			// Flags are how the chart passes these, so set them through the
+			// flag set viper is bound to; a plain viper.Set would skip the
+			// comma splitting of a slice flag.
+			if len(tt.flags) > 0 {
+				require.NoError(t, viper.BindPFlags(rootCmd.Flags()))
+			}
+
+			for name, value := range tt.flags {
+				flag := rootCmd.Flags().Lookup(name)
+				require.NotNil(t, flag)
+				require.NoError(t, flag.Value.Set(value))
+				flag.Changed = true
+
+				t.Cleanup(func() {
+					if slice, ok := flag.Value.(pflag.SliceValue); ok {
+						_ = slice.Replace(nil)
+					} else {
+						_ = flag.Value.Set(flag.DefValue)
+					}
+
+					flag.Changed = false
+				})
+			}
+
+			for key, value := range tt.set {
+				viper.Set(key, value)
+			}
+
+			cfg := controllerConfig(discardLogger(), false)
+			assert.Equal(t, tt.wantDisabled, cfg.DisablePerGatewayDataPlanes)
+			if tt.wantSecretNS == nil {
+				assert.Empty(t, cfg.SecretNamespaces)
+			} else {
+				assert.Equal(t, tt.wantSecretNS, cfg.SecretNamespaces)
+			}
+
+			assert.Equal(t, tt.wantName, cfg.ProxyDeploymentName)
+		})
+	}
+}
+
 func TestRootCmd_RejectsGatewayClassNameFlag(t *testing.T) {
 	flags := pflag.NewFlagSet("controller", pflag.ContinueOnError)
 	flags.SetOutput(io.Discard)
@@ -316,4 +451,57 @@ func TestVersion_InitialValues(t *testing.T) {
 	// Just verify they are non-empty
 	assert.NotEmpty(t, version)
 	assert.NotEmpty(t, gitsha)
+}
+
+// TestControllerConfig_CloudflareIPRanges pins both spellings the controller
+// reads the Cloudflare ranges in: comma-separated on the flag the chart
+// passes, space-separated in the environment variable.
+func TestControllerConfig_CloudflareIPRanges(t *testing.T) {
+	want := []string{"173.245.48.0/20", "2400:cb00::/32"}
+
+	t.Run("flag", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+
+		registered := rootCmd.Flags().Lookup("cloudflare-ip-ranges")
+		require.NotNil(t, registered)
+		t.Cleanup(func() { _ = registered.Value.(pflag.SliceValue).Replace(nil) })
+
+		flags := pflag.NewFlagSet("controller", pflag.ContinueOnError)
+		flags.AddFlag(registered)
+		require.NoError(t, flags.Parse([]string{"--cloudflare-ip-ranges=173.245.48.0/20,2400:cb00::/32"}))
+		require.NoError(t, viper.BindPFlags(flags))
+
+		assert.Equal(t, want, controllerConfig(discardLogger(), false).CloudflareIPRanges)
+	})
+
+	t.Run("environment", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		t.Setenv("CF_CLOUDFLARE_IP_RANGES", "173.245.48.0/20 2400:cb00::/32")
+		initConfig()
+
+		assert.Equal(t, want, controllerConfig(discardLogger(), false).CloudflareIPRanges)
+	})
+}
+
+// TestControllerConfig_SharedProxyEgressRestricted pins that the flag the
+// chart derives from the shared proxy's egress restriction reaches the
+// controller config, and that it is off when not passed.
+func TestControllerConfig_SharedProxyEgressRestricted(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+
+	registered := rootCmd.Flags().Lookup("shared-proxy-egress-restricted")
+	require.NotNil(t, registered)
+	assert.Equal(t, "false", registered.DefValue)
+	t.Cleanup(func() { _ = registered.Value.Set(registered.DefValue) })
+
+	flags := pflag.NewFlagSet("controller", pflag.ContinueOnError)
+	flags.AddFlag(registered)
+	require.NoError(t, viper.BindPFlags(flags))
+	assert.False(t, controllerConfig(discardLogger(), false).SharedProxyEgressRestricted)
+
+	require.NoError(t, flags.Parse([]string{"--shared-proxy-egress-restricted=true"}))
+	assert.True(t, controllerConfig(discardLogger(), false).SharedProxyEgressRestricted)
 }

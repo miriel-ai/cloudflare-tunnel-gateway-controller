@@ -37,23 +37,21 @@ func TestProxyDeployment_ConfigTLSMountsTheLeaf(t *testing.T) {
 	spec := render.ProxyDeployment(input).Spec.Template.Spec
 	container := spec.Containers[0]
 
-	// Volumes 0 and 1 are the always-present tunnel-token and auth-token
-	// Secrets; the leaf follows.
-	require.Len(t, spec.Volumes, 3)
-	require.NotNil(t, spec.Volumes[2].Secret)
-	assert.Equal(t, "cf-proxy-edge-config-tls-3", spec.Volumes[2].Secret.SecretName)
+	require.Len(t, spec.Volumes, 1)
+	require.NotNil(t, spec.Volumes[0].Secret)
+	assert.Equal(t, "cf-proxy-edge-config-tls-3", spec.Volumes[0].Secret.SecretName)
 
-	require.Len(t, container.VolumeMounts, 3)
-	assert.True(t, container.VolumeMounts[2].ReadOnly)
-	assert.Equal(t, spec.Volumes[2].Name, container.VolumeMounts[2].Name)
+	require.Len(t, container.VolumeMounts, 1)
+	assert.True(t, container.VolumeMounts[0].ReadOnly)
+	assert.Equal(t, spec.Volumes[0].Name, container.VolumeMounts[0].Name)
 
 	certFile, ok := envValue(&container, "PROXY_CONFIG_TLS_CERT_FILE")
 	require.True(t, ok)
-	assert.Equal(t, container.VolumeMounts[2].MountPath+"/tls.crt", certFile)
+	assert.Equal(t, container.VolumeMounts[0].MountPath+"/tls.crt", certFile)
 
 	keyFile, ok := envValue(&container, "PROXY_CONFIG_TLS_KEY_FILE")
 	require.True(t, ok)
-	assert.Equal(t, container.VolumeMounts[2].MountPath+"/tls.key", keyFile)
+	assert.Equal(t, container.VolumeMounts[0].MountPath+"/tls.key", keyFile)
 
 	for _, probe := range []*corev1.Probe{container.StartupProbe, container.LivenessProbe, container.ReadinessProbe} {
 		assert.Equal(t, corev1.URISchemeHTTPS, probe.HTTPGet.Scheme)
@@ -68,14 +66,8 @@ func TestProxyDeployment_NoConfigTLSKeepsThePlaintextWire(t *testing.T) {
 	spec := render.ProxyDeployment(testInput("edge")).Spec.Template.Spec
 	container := spec.Containers[0]
 
-	// Only the always-present tunnel-token and auth-token volumes remain;
-	// nothing TLS.
-	require.Len(t, spec.Volumes, 2)
-	assert.Equal(t, "tunnel-token", spec.Volumes[0].Name)
-	assert.Equal(t, "auth-token", spec.Volumes[1].Name)
-	require.Len(t, container.VolumeMounts, 2)
-	assert.Equal(t, "tunnel-token", container.VolumeMounts[0].Name)
-	assert.Equal(t, "auth-token", container.VolumeMounts[1].Name)
+	assert.Empty(t, spec.Volumes)
+	assert.Empty(t, container.VolumeMounts)
 
 	_, ok := envValue(&container, "PROXY_CONFIG_TLS_CERT_FILE")
 	assert.False(t, ok)

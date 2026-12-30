@@ -20,7 +20,7 @@ proxy:
     name: cloudflare-tunnel-token
 ```
 
-The `cloudflare-credentials` Secret must contain an `api-token` key; the `cloudflare-tunnel-token` Secret must contain a `tunnel-token` key. `cloudflareCredentialsSecretRef` is optional: leave its `name` empty to render a GatewayClassConfig without it and run in [no-API mode](gatewayclassconfig.md#no-api-mode). See [GatewayClassConfig](gatewayclassconfig.md) for the full credential layout.
+The `cloudflare-credentials` Secret must contain an `api-token` key; the `cloudflare-tunnel-token` Secret must contain a `tunnel-token` key. `cloudflareCredentialsSecretRef` is optional only with `gatewayClassConfig.noAPIMode: true`, which renders a GatewayClassConfig without it and runs in [no-API mode](gatewayclassconfig.md#no-api-mode); the flag fails the render if the reference or `accountId` is also set, and without the flag an empty `name` fails it. See [GatewayClassConfig](gatewayclassconfig.md) for the full credential layout.
 
 ### Controller Configuration
 
@@ -45,8 +45,8 @@ controller:
   # clusterDomain: ""  # Auto-detected from /etc/resolv.conf when empty
 
 leaderElection:
-  enabled: true        # Required when replicaCount > 1
-  leaseName: cloudflare-tunnel-gateway-controller-leader
+  enabled: true        # The default; required when replicaCount > 1
+  leaseName: ""        # Empty uses <fullname>-leader
 ```
 
 ### Controller NetworkPolicy
@@ -58,7 +58,7 @@ These values shape the controller pod's own policy. The proxy's policy has its o
 | `networkPolicy.enabled` | bool | `false` | Render a NetworkPolicy for the controller pods: ingress to the metrics and health ports from the sources in `networkPolicy.ingress.from`, egress to DNS, the Kubernetes API ports, Cloudflare on 443 and the proxies' config-API port |
 | `networkPolicy.ingress.from` | list | `[]` | Sources admitted to the metrics and health ports; empty admits no in-cluster source. Kubelet probes come from the node, which most CNIs admit regardless of policy; on a CNI that enforces policy on node-to-pod traffic, list the node source here too or the probes fail |
 | `networkPolicy.kubernetesApiIpBlocks` | list | `[]` | Destination CIDRs for the Kubernetes API egress rule (TCP 443 and 6443); empty permits those ports to every destination, which leaves the Cloudflare rule without effect on 443 |
-| `networkPolicy.cloudflareIpRanges` | object | Cloudflare's published ranges | `ipv4` and `ipv6` CIDR lists for the Cloudflare egress rule, shared with the proxy's edge-egress rule; emptying both stops the render while `networkPolicy.enabled` is on, or while `proxy.networkPolicy.egressRestricted` is on with the proxy policy rendered |
+| `networkPolicy.cloudflareIpRanges` | object | Cloudflare's published ranges | `ipv4` and `ipv6` CIDR lists for the Cloudflare egress rule, shared with the proxy's edge-egress rule and passed to the controller as `--cloudflare-ip-ranges` for per-Gateway planes of a class with `restrictPerGatewayEgress`; emptying both stops the render while `networkPolicy.enabled` is on, or while `proxy.networkPolicy.egressRestricted` is on with the proxy policy rendered, and, like an entry that is not a CIDR, refuses the dedicated-plane Gateways of a class with `restrictPerGatewayEgress` |
 
 See [Egress Requirements](../reference/security.md#egress-requirements) for what a CIDR peer does and does not match.
 
@@ -130,6 +130,7 @@ The `proxy` section configures the in-process L7 reverse proxy. The proxy embeds
 | --- | --- | --- | --- |
 | `proxy.tunnelTokenSecretRef.name` | string | `""` | Name of the Secret containing the tunnel token (REQUIRED) |
 | `proxy.tunnelTokenSecretRef.key` | string | `"tunnel-token"` | Key in the Secret containing the tunnel token |
+| `proxy.tunnelTokenFromFile` | bool | `false` | Deliver the token to the shared proxy and every per-Gateway data plane as a mounted Secret file named by `TUNNEL_TOKEN_FILE` instead of a `TUNNEL_TOKEN` env var, which keeps it out of `/proc/<pid>/environ` and environment captures (the proxy still holds it in memory, so a memory dump can contain it). Needs a proxy image that supports `TUNNEL_TOKEN_FILE`: an older one, such as one pinned through `proxy.image.*` or any `GatewayConfig.spec.image`, starts in standalone mode, Ready but without a tunnel. It also passes the controller `--proxy-token-from-file`, so a pinned controller `image.*` must know that flag (an older one exits on it). Turning it on rolls the shared proxy and every dedicated plane once. The config-API bearer token moves with it, as a mounted file named by `PROXY_AUTH_TOKEN_FILE` instead of `PROXY_AUTH_TOKEN` ([Security reference](../reference/security.md#tunnel-token-delivery)) |
 
 ### Resources
 
@@ -195,7 +196,7 @@ A duration written as zero, such as `"0s"` or `"0h0m0s"`, fails schema validatio
 | `proxy.service.annotations` | object | `{}` | Service annotations |
 | `proxy.metrics.enabled` | bool | `true` | Expose request-level proxy metrics on the config-API port |
 | `proxy.networkPolicy.enabled` | bool | `true` | Render the proxy NetworkPolicy (ingress-only; locks the config-API port to the controller pod) |
-| `proxy.networkPolicy.egressRestricted` | bool | `false` | Also restrict egress to DNS + the Cloudflare edge + cluster services |
+| `proxy.networkPolicy.egressRestricted` | bool | `false` | Also restrict egress to DNS, the Cloudflare ranges on TCP 443 and on TCP and UDP 7844, and TCP to pods in any namespace. Backends, authorization services and trace collectors outside the cluster are not admitted unless they sit in those ranges on those ports or listen on 53; see [Proxy Egress Requirements](../reference/security.md#proxy-egress-requirements). Shared proxy only: per-Gateway planes take the same restriction from the GatewayClassConfig's [`restrictPerGatewayEgress`](gatewayclassconfig.md#specrestrictpergatewayegress-optional). While this and `proxy.networkPolicy.enabled` are on, a class whose dedicated planes stay open gets an advisory Warning Event once per controller start |
 | `proxy.networkPolicy.ingress.from` | list | `[]` | Extra namespaces/pods allowed to reach the config-API port, admitted alongside the controller pod |
 | `proxy.networkPolicy.monitoringNamespaceSelector` | object | `{}` | LabelSelector for namespaces additionally allowed to reach the per-Gateway proxies' config-API/metrics port |
 | `proxy.authTokenSecretRef.name` | string | `""` | Secret name for the controller→proxy config-API Bearer token; leave empty to let the controller generate and manage the token automatically at startup (the config API is always authenticated) |
@@ -265,7 +266,22 @@ hostnameOwnershipPolicy:
   admissionPolicy: true     # false keeps only the controller-side layer
 ```
 
-See the [Multi-Tenancy guide](../guides/multi-tenancy.md) for the namespace-label convention and fail-closed semantics, and the [Per-Gateway Isolation guide](../guides/per-gateway-isolation.md) for dedicated data planes (configured via the `GatewayConfig` CRD, not Helm values).
+See the [Multi-Tenancy guide](../guides/multi-tenancy.md) for the namespace-label convention and fail-closed semantics, and the [Per-Gateway Isolation guide](../guides/per-gateway-isolation.md) for dedicated data planes (configured per Gateway through the `GatewayConfig` CRD; the chart's `perGatewayDataPlanes` values below only decide what RBAC the controller gets to manage them).
+
+```yaml
+perGatewayDataPlanes:
+  enabled: true
+  extraSecretNamespaces: []
+```
+
+| Value | Type | Default | Description |
+|-------|------|---------|-------------|
+| `perGatewayDataPlanes.enabled` | bool | `true` | Grant the controller the cluster-wide Secret access and the write access to Deployments, Services, HorizontalPodAutoscalers and NetworkPolicies that dedicated data planes need; `false` for shared-plane-only installs, where Secret access becomes namespaced Roles and a Gateway requesting a dedicated plane is refused with `PerGatewayDataPlanesDisabled`. `false` passes new controller flags, so a pinned controller `image.*` must be from the same release or later (an older one exits on the unknown flag) |
+| `perGatewayDataPlanes.extraSecretNamespaces` | list | `[]` | Namespaces, beyond the release namespace, the controller may read Secrets in when `enabled` is `false`; ignored when `enabled` is `true`. Each listed namespace gets a read-only Role and RoleBinding, so it must already exist or the install or upgrade fails |
+
+These values are not `gatewayClassConfig.perGatewayDataPlanes.defaultGatewayConfigName`, which makes a dedicated plane the class default; setting that name while `perGatewayDataPlanes.enabled` is `false` fails the render, since every Gateway of the class would be refused. `gatewayClassConfig.restrictPerGatewayEgress` fails the render in the same way, since no dedicated data plane is left for it to restrict.
+
+See [RBAC Configuration](../reference/security.md#rbac-configuration) for what each mode grants and how a Secret reference outside the listed namespaces is reported.
 
 ## Upgrading
 
@@ -278,12 +294,12 @@ helm upgrade cloudflare-tunnel-gateway-controller \
 
 !!! tip "Version Pinning"
 
-    Pin to specific versions in production:
+    Pin to a specific chart version in production. Replace `<version>` with the release version without its leading `v`, as listed on the [releases page](https://github.com/lexfrei/cloudflare-tunnel-gateway-controller/releases):
 
     ```bash
     helm upgrade cloudflare-tunnel-gateway-controller \
       oci://ghcr.io/lexfrei/charts/cloudflare-tunnel-gateway-controller \
-      --version 1.0.0 \
+      --version <version> \
       --namespace cloudflare-tunnel-system \
       --values values.yaml
     ```

@@ -86,7 +86,7 @@ helm template test charts/cloudflare-tunnel-gateway-controller --values charts/c
 
 - **ProxySyncer** (`internal/controller/proxy_syncer.go`): Converts HTTPRoutes into proxy config and pushes to proxy endpoints via HTTP API. Resolves headless service DNS for endpoint discovery. Validates cross-namespace backends via ReferenceGrant. Push state is per data-plane partition (`syncPartition`), each with its own steady-state-skip cache, endpoints, and auth token.
 
-- **GatewayInfraReconciler** (`internal/controller/gateway_infra_reconciler.go`): Renders and reconciles per-Gateway data planes (#479) — a dedicated proxy Deployment, headless config Service, a config-API NetworkPolicy, and optional HPA for Gateways carrying `spec.infrastructure.parametersRef` → `GatewayConfig`, or, when their GatewayClassConfig sets `perGatewayDataPlanes.defaultGatewayConfigName`, for every Gateway of the class without one (the namespace's GatewayConfig of that name; missing → `InvalidParameters`). `config.DataPlaneRef` is the single shared-vs-dedicated decision. Resources are controller-owned (GC on Gateway delete, drift-healed, deleted on opt-out only when owned). Writes no Gateway status; GatewayReconciler stays the single status writer and gates `Programmed` on the rendered Deployment's readiness in per-Gateway mode.
+- **GatewayInfraReconciler** (`internal/controller/gateway_infra_reconciler.go`): Renders and reconciles per-Gateway data planes (#479) — a dedicated proxy Deployment, headless config Service, a config-API NetworkPolicy, and optional HPA for Gateways carrying `spec.infrastructure.parametersRef` → `GatewayConfig`, or, when their GatewayClassConfig sets `perGatewayDataPlanes.defaultGatewayConfigName`, for every Gateway of the class without one (the namespace's GatewayConfig of that name; missing → `InvalidParameters`). `config.DataPlaneRef` is the single shared-vs-dedicated decision. Resources are controller-owned (GC on Gateway delete, drift-healed, deleted on opt-out only when owned). Writes no Gateway status; GatewayReconciler stays the single status writer and gates `Programmed` on the rendered Deployment's readiness in per-Gateway mode. Not registered under `--per-gateway-data-planes=false` (chart `perGatewayDataPlanes.enabled=false`); GatewayReconciler then refuses Gateways that request a dedicated plane with `Accepted=False/PerGatewayDataPlanesDisabled`.
 
 - **Route partitioning** (`internal/controller/route_partition.go`): Accepted routes are split per data plane (shared + one partition per opted-in Gateway). The Cloudflare sync writes one ingress document per TUNNEL (same-tunnel partitions merge); the proxy push delivers each partition's config to its own endpoints, with same-tunnel partitions receiving the union (the edge load-balances a tunnel's requests across all its connectors). Partition membership is the isolation guarantee.
 
@@ -94,7 +94,7 @@ helm template test charts/cloudflare-tunnel-gateway-controller --values charts/c
 
 ### Custom Resource Definitions
 
-- **GatewayClassConfig** (`api/v1alpha1/`): Cluster-scoped CRD for configuring Cloudflare credentials and tunnel ID. Referenced by GatewayClass via `parametersRef`. Spec carries `cloudflareCredentialsSecretRef`, `tunnelID`, and the optional `accountId`, `allowSharedTunnels`, `maxDataPlanesPerNamespace` and `perGatewayDataPlanes`. Shared-proxy configuration (replicas, tunnel token, probes, access log, websocket timeouts) lives in Helm chart values, not in the CRD.
+- **GatewayClassConfig** (`api/v1alpha1/`): Cluster-scoped CRD for configuring Cloudflare credentials and tunnel ID. Referenced by GatewayClass via `parametersRef`. Spec carries the optional `cloudflareCredentialsSecretRef` (omitted = no-API mode, no Cloudflare API calls for the shared plane), `tunnelID`, and the optional `accountId`, `allowSharedTunnels`, `maxDataPlanesPerNamespace`, `restrictPerGatewayEgress` and `perGatewayDataPlanes`. Shared-proxy configuration (replicas, tunnel token, probes, access log, websocket timeouts) lives in Helm chart values, not in the CRD.
 
 - **GatewayConfig** (`api/v1alpha1/gatewayconfig_types.go`): Namespaced CRD for per-Gateway data planes, referenced from `Gateway.spec.infrastructure.parametersRef`. Carries the namespace-local connector-token Secret ref (tunnel identity is PARSED from the token — no separate tunnelID field), optional API-credential and push-auth overrides, replicas/autoscaling (CEL: mutually exclusive), resources, and image override.
 
@@ -132,6 +132,8 @@ helm template test charts/cloudflare-tunnel-gateway-controller --values charts/c
 
 Renovate automerges patch, pin and digest updates. A minor update automerges only for `k8s.io/*`, `sigs.k8s.io/controller-runtime`, the two Gateway API modules and the `hack/tools` code generators (`controller-tools`, `crd-ref-docs`); every other minor update and every major update waits for review. GitHub Actions updates are the exception: a separate rule automerges them at every level, major included. The per-package `automerge: false` entries described under Cloudflared Fork hold regardless of update type.
 
+The Kubernetes libraries and controller-runtime move as one batch. Renovate groups them, but a group only bundles what has been released, so a new `k8s.io/*` minor arrives alone while controller-runtime has no release built against it, and that pull request would automerge if its required checks passed. `TestKubernetesLibrariesMoveAsOneBatch` in `internal/docsdrift` fails it until controller-runtime joins the same pull request: every `k8s.io` library the root `go.mod` requires at a Kubernetes release tag has to be on one minor, the one controller-runtime is built against, and a pre-release or a pseudo-version on such a release line fails it too. While that pull request waits, patch updates of both wait with it, because Renovate keeps one branch for the group. The pairing it checks, controller-runtime v0.N with Kubernetes v0.(N+12), is upstream's habit and not a contract; if upstream breaks it, the test fails on a complete batch and its constant is what to change.
+
 ### Gateway API bumps
 
 The two Gateway API modules move as one Renovate PR, grouped in `renovate.json`. Two custom managers rewrite the pinned version claims, so the PR arrives with the install commands, `hack/conformance-setup.sh`'s CRD pin, the chart README and the prose in the root `README.md`, `prerequisites.md` and `limitations.md` already consistent with the vendored module. `internal/docsdrift` asserts both halves of that: every pinned claim is matched by a pattern whose file Renovate actually reads, and no pattern captures a version it does not own — those files also carry historical version mentions that must not move. Install URLs are found by scanning the tree rather than listed, so a new page that carries one is pinned from the start and fails until the custom manager covers it: its path in `managerFilePatterns`, and a `matchStrings` entry too if the URL is not the `standard-install.yaml` form already matched; `installURLUnpinned` in `gatewayapiversiondoc_test.go` names the paths the scan skips on purpose. A grouped bump is automergeable, so it can land without anyone reading it; that is a deliberate maintainer decision, and a minor bump still stops on `TestVendoredGatewayAPIMinorHasBeenAudited` until someone reads the new minor's normative changes against the spec audit and moves `auditedGatewayAPIMinor` by hand. `TestBundleVersionMatchesGoMod` names the cause when an upstream release ships a `consts.BundleVersion` that disagrees with its own module tag; without it that mismatch shows up only as every pinned claim reported stale, because the claims are checked against the constant while Renovate writes the module version.
@@ -153,7 +155,7 @@ The project uses a fork of cloudflared: `github.com/miriel-ai/cloudflared` (via 
 - Patches: two commits — `OverrideProxy` field in `orchestration/orchestrator.go` (custom OriginProxy injection) and `Observer.Close` in `connection/observer.go` (stop the dispatch goroutine and release sinks between bootstrap attempts)
 - **NEVER patch vendor directly** — always update the fork and re-vendor
 - When upgrading cloudflared version: rebase the fork's `miriel` branch onto the new upstream tag/commit (no force-push: cut a topic branch from the tag, re-apply the patches, merge it into `miriel` with a merge commit), update `replace` directive and pseudo-version in `go.mod`, then `go mod tidy && go mod vendor`
-- **Rebase cadence: monthly, or on any notable upstream cloudflared release.** Renovate bumps only the `require` digest, which the `replace` directive overrides — a Renovate bump is the signal that the fork is stale, not a real upgrade. Keep `require` and `replace` on the same upstream base so the pins do not mislead. `renovate.json` sets `automerge: false` on that `require` bump (and on the equivalent `quic-go/quic-go` and `chungthuang/quic-go` entries behind the second `replace`), so the signal still arrives as a PR but nothing merges itself — read `go.mod`'s `FIXME(#610)` comments before merging any of the three by hand. Renovate is disabled entirely for `github.com/miriel-ai/cloudflared`, the fork's own replace target: that pin only ever moves through the rebase described above, never through an automated bump
+- **Rebase cadence: monthly, or on any notable upstream cloudflared release.** Renovate bumps only the `require` digest, which the `replace` directive overrides — a Renovate bump is the signal that the fork is stale, not a real upgrade. Keep `require` and `replace` on the same upstream base so the pins do not mislead. `renovate.json` sets `automerge: false` on that `require` bump (and on the equivalent `quic-go/quic-go` and `cloudflare/quic-go` entries behind the second `replace`), so the signal still arrives as a PR but nothing merges itself — read `go.mod`'s `FIXME(#610)` comments before merging any of the three by hand. Renovate is disabled entirely for `github.com/miriel-ai/cloudflared`, the fork's own replace target: that pin only ever moves through the rebase described above, never through an automated bump
 - **Sync the quic-go pin on every rebase**: our `replace github.com/quic-go/quic-go` line mirrors upstream cloudflared's own replace verbatim and only moves together with the fork rebase — diff the two lines as part of every rebase and never repoint ours alone.
 - **Canary tests post-rebase**: `TestVendoredCloudflaredUpgradeConstantsPinned` (`internal/tunnel/origin_vendor_drift_test.go`) fails loudly if the WebSocket signalling header / token constants drift. If it fires, audit `internal/tunnel/origin.go` `GatewayOriginProxy.ProxyHTTP` and any sibling behavioural tests (notably `TestGatewayOriginProxy_ProxyHTTP_WebSocketReinjectsHeaders`) before re-pinning the constants.
 
@@ -163,7 +165,7 @@ Configuration is split between the GatewayClassConfig CRD (controller-side) and 
 
 GatewayClassConfig spec (referenced by GatewayClass parametersRef):
 
-- `cloudflareCredentialsSecretRef` - Secret with `api-token` key (required)
+- `cloudflareCredentialsSecretRef` - Secret with `api-token` key (optional; omit for [no-API mode](docs/configuration/gatewayclassconfig.md#no-api-mode))
 - `tunnelID` - Cloudflare Tunnel UUID (required)
 - `accountId` - Auto-detected if API token has single account access
 
@@ -172,6 +174,11 @@ Helm chart proxy values:
 - `proxy.tunnelTokenSecretRef` - Secret with `tunnel-token` key (required); supplied directly to the proxy pods, not via the CRD
 - `proxy.replicas`, `proxy.image.*`, `proxy.resources`, `proxy.healthProbes` - proxy deployment knobs
 - `proxy.accessLog.*`, `proxy.websocket.*`, `proxy.authTokenSecretRef` - proxy runtime tuning
+- `proxy.tunnelTokenFromFile` - deliver the connector token as a mounted file (`TUNNEL_TOKEN_FILE`) instead of an env var; off by default
+
+Helm chart RBAC values (top-level, not proxy or CRD settings):
+
+- `perGatewayDataPlanes.enabled`, `perGatewayDataPlanes.extraSecretNamespaces` - `false` drops the dedicated-plane write RBAC and the cluster-wide Secret grant (Secret reads limited to the release namespace plus the listed ones)
 
 ## Project Structure
 
@@ -416,7 +423,7 @@ Run checks relevant to the files you changed:
 |---------------|-----------------|
 | `*.go` | `go test -race ./...` and `make lint` |
 | `api/v1alpha1/**` | `make generate` (deepcopy, chart CRDs, `docs/reference/api.md`); CI runs `make verify-generated` |
-| `charts/**` | `helm unittest`, `helm lint`, `./hack/chart-reuse-values.sh`, `make helm-docs` |
+| `charts/**` | `helm unittest`, `helm lint`, `./hack/chart-reuse-values.sh`, `./hack/chart-examples.sh`, `make helm-docs` |
 | `**/*.md` | `markdownlint-cli2 '**/*.md'` |
 | `docs/**` | `mkdocs build --strict` |
 
@@ -479,6 +486,8 @@ When creating issues, apply at minimum one `kind/*`, one `area/*`, one `priority
 
 PRs are labelled automatically by `.github/workflows/pr-labels.yaml`: `kind/*` and `area/*` are derived from the Conventional Commit title (`feat(proxy): …` → `kind/feature` + `area/proxy`), and `size/*` is derived from the line-change count of non-vendored / non-generated files. The mapping lives in `.github/scripts/pr-labels.js` (unit-tested via stdlib `node --test`); update both there and `.github/labels.yml` when the taxonomy changes. The autolabeler is **additive** — it never removes a label, including labels it added itself in a previous run. Consequence: if you rename a PR from `feat(proxy): …` → `fix(controller): …`, both `area/proxy` and `area/controller` end up applied. Manual overrides (`kind/breaking-change`, `priority/*`) also stick. Remove a stale label via the GitHub UI when you rename a PR scope.
 
+GitHub blocks `pull_request_target` in public repositories unless an Actions event policy allows it, and the repository's policy (Settings → Actions → Policies) allows it for `pr-labels.yaml` only. A workflow on that event which the policy does not name fails at startup with no job and no check, so nothing turns red: when labels stop appearing, look for `startup_failure` in `gh run list --workflow pr-labels.yaml`.
+
 Trigger detail: `pull_request_target` fires on `opened` / `synchronize` / `reopened` / `edited`. `edited` covers title, body, and base-ref changes (not just the title); the labelling run is idempotent so this is cheap noise, not a bug. Renovate / Dependabot PRs also pass through and pick up `kind/cleanup` + `area/dependencies` + `size/*` on top of whatever the bot already applied (Renovate's own `area/dependencies` matches what the labeller would have derived, so the result is the same label, not a duplicate).
 
 CI coverage for the autolabeler is asymmetric:
@@ -539,7 +548,9 @@ Standalone labels not enumerated above (`epic`, `community`, `help wanted`, `goo
 - `lifecycle/active` — Actively being worked on by a contributor
 - `lifecycle/frozen` — Should not auto-close due to staleness
 - `lifecycle/stale` — Stale due to no activity
-- `lifecycle/rotten` — Aged beyond stale; will auto-close
+- `lifecycle/rotten` — Closed after staying stale
+
+`.github/workflows/stale.yaml` runs daily: an issue or PR idle for 60 days gets `lifecycle/stale`, and one still idle 14 days later is closed with `lifecycle/rotten`; any activity removes `lifecycle/stale`. Label an item `lifecycle/frozen` to keep it open. The workflow's `exempt-issue-labels` and `exempt-pr-labels` list the other labels that exempt an item; PRs carrying `area/dependencies` are among them, so Renovate PRs never go stale, and Renovate keeps `lifecycle/frozen` on the Dependency Dashboard issue through `dependencyDashboard.labels` in `renovate.json`.
 
 ### do-not-merge/ — PR merge blockers (Prow convention)
 

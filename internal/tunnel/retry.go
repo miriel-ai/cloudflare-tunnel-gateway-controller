@@ -32,6 +32,13 @@ const (
 // cloudflared's error text (which is not a stable contract across vendor
 // bumps) and returns immediately rather than backing off.
 //
+// Nothing supervisor.StartTunnelDaemon returns is marked. Its
+// constructor reports a configuration it rejects and an edge it cannot
+// resolve with no type to tell them apart, and only the edge depends on
+// anything outside this package: the supervisor configuration is fixed by
+// buildTunnelConfig, so TestBuildTunnelConfig_SupervisorAcceptsConfig guards
+// it in CI instead.
+//
 // Deliberately NOT covered: a well-formed tunnel token that the Cloudflare
 // edge rejects (revoked, deleted tunnel, wrong secret) rather than a token
 // that fails to parse. cloudflared marks that rejection Permanent
@@ -55,34 +62,24 @@ func markNonRetryable(err error) error {
 }
 
 // ensureRetrySafeRegisterer swaps prometheus.DefaultRegisterer for a
-// wrapper that tolerates re-registering the same collector, unless it is
-// already wrapped. StartTunnelWithRetry calls this before every attempt.
+// retrySafeRegisterer, unless it is already wrapped. StartTunnelWithRetry
+// calls this once, before the first attempt.
 //
 // It exists because a bootstrap retry calls StartTunnel -- and therefore
 // buildOrchestrator and, further in, the vendored supervisor.NewSupervisor
 // -- more than once in the same process. Both unconditionally MustRegister
-// cloudflared's own Prometheus collectors on prometheus.DefaultRegisterer
+// freshly constructed cloudflared collectors on prometheus.DefaultRegisterer
 // (origins.NewMetrics inside buildTunnelConfig; v3.NewMetrics inside
-// NewSupervisor), written assuming "construct once per process." A second
-// bootstrap attempt registering the exact same collector a second time is
-// not a bug to report -- it is the still-registered collector from the
-// first (failed) attempt, so client_golang's AlreadyRegisteredError for
-// that specific case is swallowed rather than left to panic. A genuine
-// registration failure (a different metric, malformed descriptor) is not
-// an AlreadyRegisteredError and still panics.
+// NewSupervisor), written assuming "construct once per process." The plain
+// registry would panic on the second attempt's AlreadyRegisteredError, or,
+// with that error swallowed, keep exposing the failed attempt's collectors
+// while the running attempt writes to collectors nobody scrapes.
+// v3.NewMetrics is inside the vendored fork with no injection point, so the
+// registerer is the only place to fix both without a fork patch.
 //
-// buildOrchestrator's origins.NewMetrics call is the only one this package
-// controls directly and could otherwise fix by memoizing instead (reusing
-// one collector across attempts keeps that specific metric's value alive
-// across retries); v3.NewMetrics is inside the vendored fork with no
-// injection point for a memoized registerer, so this wrapper is the only
-// fix available without a fork patch. One mechanism for both is simpler
-// than two, and it comes at a bounded, documented cost: the collector
-// object from a failed attempt is orphaned (unregistered but referenced by
-// that attempt's already-discarded origin dialer/DNS resolver), so these
-// specific cloudflared-internal metrics stop advancing until the process
-// actually connects or restarts. Neither collector is on the proxy's own
-// documented metrics surface.
+// The wrapper makes a scrape read the collectors of the latest attempt to
+// register them. Their counters start from zero on that attempt, as they
+// would after a process restart.
 func ensureRetrySafeRegisterer() {
 	if _, ok := prometheus.DefaultRegisterer.(retrySafeRegisterer); ok {
 		return
@@ -91,29 +88,52 @@ func ensureRetrySafeRegisterer() {
 	prometheus.DefaultRegisterer = retrySafeRegisterer{prometheus.DefaultRegisterer}
 }
 
-// retrySafeRegisterer wraps a prometheus.Registerer so MustRegister no
-// longer panics when a collector describing an already-registered metric
-// (same name and labels, not necessarily the same object) is registered
-// again. See ensureRetrySafeRegisterer for why that happens on a bootstrap
-// retry, and why swallowing it here is safe.
+// retrySafeRegisterer wraps a prometheus.Registerer so MustRegister of a
+// collector describing an already-registered metric replaces what the
+// registry exposes instead of panicking. Every collector MustRegister adds is
+// registered behind a replaceableCollector, so the replacement is one atomic
+// store and no scrape ever misses the family. A duplicate of a collector the
+// wrapper did not register (one registered on the underlying registry
+// directly, as an init() does) is ignored, and that collector stays exposed.
+// Errors other than AlreadyRegisteredError still panic.
 type retrySafeRegisterer struct {
 	prometheus.Registerer
 }
 
 func (r retrySafeRegisterer) MustRegister(collectors ...prometheus.Collector) {
 	for _, c := range collectors {
-		err := r.Register(c)
+		replaceable := &replaceableCollector{}
+		replaceable.current.Store(&c)
+
+		err := r.Register(replaceable)
 		if err == nil {
 			continue
 		}
 
 		var alreadyRegistered prometheus.AlreadyRegisteredError
-		if errors.As(err, &alreadyRegistered) {
-			continue
+		if !errors.As(err, &alreadyRegistered) {
+			panic(err)
 		}
 
-		panic(err)
+		if existing, ok := alreadyRegistered.ExistingCollector.(*replaceableCollector); ok {
+			existing.current.Store(&c)
+		}
 	}
+}
+
+// replaceableCollector exposes whichever collector was stored last. The
+// registry keys collectors by their descriptors, which every replacement
+// shares, so swapping the inner collector never re-registers anything.
+type replaceableCollector struct {
+	current atomic.Pointer[prometheus.Collector]
+}
+
+func (r *replaceableCollector) Describe(ch chan<- *prometheus.Desc) {
+	(*r.current.Load()).Describe(ch)
+}
+
+func (r *replaceableCollector) Collect(ch chan<- prometheus.Metric) {
+	(*r.current.Load()).Collect(ch)
 }
 
 // StartTunnelWithRetry wraps StartTunnel in a capped exponential-backoff
@@ -123,17 +143,20 @@ func (r retrySafeRegisterer) MustRegister(collectors ...prometheus.Collector) {
 // briefly unreachable -- retries instead of returning, so the caller does
 // not exit and crash-loop while the condition clears on its own.
 //
-// The retry is deliberately scoped to the bootstrap window only. cloudflared
-// reconnects transparently on its own once a connection has been
-// established (that is what Config.OnConnected observes); if StartTunnel
-// still returns an error after OnConnected has already fired once, that
-// means cloudflared exhausted its own reconnect budget entirely, which is a
-// different failure than "never got up in the first place" and is returned
-// unchanged here. Retrying it silently would be actively worse than the
-// previous exit(1): proxy.Router's tunnel-connected readiness gate is a
-// one-way latch (see its doc comment) that never flips back to NotReady, so
-// a pod stuck in this state would keep reporting Ready while unable to serve
-// any traffic.
+// The retry is deliberately scoped to the bootstrap window only. Once a
+// connection has been established (that is what Config.OnConnected
+// observes), cloudflared reconnects each HA connection on its own, except one
+// whose re-registration the edge refuses with RateLimitExceeded: that
+// connection is stopped for good. If StartTunnel still returns an error after
+// OnConnected has already fired once, either every HA connection has ended
+// that way or, with the support_tunnel_bootstrap feature on, cloudflared
+// restarted the connections after an account region change and the first
+// one of the new group failed. Either is a different failure than "never got
+// up in the first place" and is returned unchanged here. Retrying it
+// silently would be actively worse than the previous exit(1):
+// proxy.Router's tunnel-connected readiness gate is a one-way latch (see its
+// doc comment) that never flips back to NotReady, so a pod stuck in this
+// state would keep reporting Ready while unable to serve any traffic.
 //
 // A non-retryable failure (see errNonRetryableStart) also returns
 // immediately -- retrying a deterministic misconfiguration never succeeds.
@@ -234,7 +257,11 @@ func startTunnelWithRetry(
 		wait := jitter(delay)
 
 		msg := "tunnel bootstrap dial failed, retrying"
-		if isPermanentRegistration(err) {
+
+		switch {
+		case errors.Is(err, connection.ErrRateLimitExceeded):
+			msg = connectionLimitMsg
+		case isPermanentRegistration(err):
 			msg = registrationRejectedMsg
 		}
 
@@ -261,6 +288,13 @@ func startTunnelWithRetry(
 // like a network problem; this one sends the operator to the token instead.
 const registrationRejectedMsg = "tunnel bootstrap: the edge rejected this connector's registration, retrying; " +
 	"check the tunnel token and that the tunnel still exists"
+
+// connectionLimitMsg replaces the generic retry line when the edge refused the
+// registration because the tunnel already holds as many connections as it
+// allows. The token is valid; a slot frees only when another connector of the
+// same tunnel disconnects.
+const connectionLimitMsg = "tunnel bootstrap: the tunnel is at its connection limit, retrying; " +
+	"stop another connector of this tunnel or lower the replica count"
 
 // isPermanentRegistration reports whether err carries a registration the edge
 // answered with a refusal it did not ask to retry. The supervisor passes the

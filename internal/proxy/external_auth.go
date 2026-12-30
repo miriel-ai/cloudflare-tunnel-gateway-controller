@@ -40,6 +40,9 @@ const (
 	externalAuthAllowed = "allowed"
 	externalAuthDenied  = "denied"
 	externalAuthError   = "error"
+	// externalAuthRejected is a request the filter refused before calling
+	// the service: its body was too large, too slow, or a gRPC stream.
+	externalAuthRejected = "rejected"
 )
 
 // externalAuthOutcomeKey carries an *externalAuthOutcome in a request's
@@ -63,6 +66,8 @@ var (
 	errExternalAuthPath     = errors.New("externalAuth path is not a valid path prefix")
 	errExternalAuthAnswer   = errors.New("authorization answer exceeds the proxy's bounds")
 	errExternalAuthNoDialer = errors.New("externalAuth needs the handler's transport pool")
+
+	errExternalAuthControlHeader = errors.New("externalAuth allowedResponseHeaders lists a control header")
 )
 
 // externalAuthOwnedHeader reports a header never copied from an
@@ -111,6 +116,12 @@ func validateExternalAuth(cfg *ExternalAuthConfig) error {
 		return errors.Wrapf(errExternalAuthPath, "%q", cfg.Path)
 	}
 
+	for _, name := range cfg.AllowedResponseHeaders {
+		if routebinding.ControlResponseHeader(name) {
+			return errors.Wrapf(errExternalAuthControlHeader, "%q", name)
+		}
+	}
+
 	return nil
 }
 
@@ -124,6 +135,7 @@ type externalAuthFilter struct {
 	client          *http.Client
 	timeout         time.Duration
 	metrics         *Metrics
+	maxBody         int64
 }
 
 func newExternalAuthFilter(cfg *ExternalAuthConfig, factory TransportFactory, timeout time.Duration) (*externalAuthFilter, error) {
@@ -150,33 +162,41 @@ func newExternalAuthFilter(cfg *ExternalAuthConfig, factory TransportFactory, ti
 		prefix:    prefix,
 		rawPrefix: rawPrefix,
 		client: &http.Client{
-			Transport: factory(target.Host, BackendProtocolHTTP, cfg.TLS, 0),
+			Transport: factory(target.Host, backendProtocolExternalAuth, cfg.TLS, 0),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
 		timeout: timeout,
+		maxBody: cfg.ForwardBodyMaxSize,
 	}
 
 	for _, name := range cfg.AllowedRequestHeaders {
 		filter.allowedRequest = append(filter.allowedRequest, http.CanonicalHeaderKey(name))
 	}
 
-	if len(cfg.AllowedResponseHeaders) > 0 {
-		filter.allowedResponse = make(map[string]bool, len(cfg.AllowedResponseHeaders))
-		for _, name := range cfg.AllowedResponseHeaders {
-			filter.allowedResponse[http.CanonicalHeaderKey(name)] = true
-		}
+	filter.allowedResponse = make(map[string]bool, len(cfg.AllowedResponseHeaders))
+	for _, name := range cfg.AllowedResponseHeaders {
+		filter.allowedResponse[http.CanonicalHeaderKey(name)] = true
 	}
 
 	return filter, nil
 }
 
 // ProcessRequest asks the authorization service about req. It returns nil
-// only for a 200 answer, after copying the answer's headers onto req; every
-// other outcome is a response that ends the request.
+// only for a 200 answer, after removing the listed headers and copying the
+// answer's onto req; every other outcome is a response that ends the request.
+// The filter's timeout bounds receiving a forwarded body and the call.
 func (f *externalAuthFilter) ProcessRequest(req *http.Request) *http.Response {
-	answer, err := f.ask(req)
+	ctx, cancel := context.WithTimeout(req.Context(), f.timeout)
+	defer cancel()
+
+	body, refused := f.forwardedBody(ctx, req)
+	if refused != nil {
+		return refused
+	}
+
+	answer, err := f.ask(ctx, req, body)
 	if err != nil {
 		slog.Debug("external authorization failed", "host", extractHost(req), "error", err)
 
@@ -221,24 +241,29 @@ type externalAuthAnswer struct {
 	Body       []byte
 }
 
-func (f *externalAuthFilter) ask(req *http.Request) (*externalAuthAnswer, error) {
-	ctx, cancel := context.WithTimeout(req.Context(), f.timeout)
-	defer cancel()
+func (f *externalAuthFilter) ask(ctx context.Context, req *http.Request, body []byte) (*externalAuthAnswer, error) {
+	ctx, sentOn := withConnTrace(ctx)
+
+	var payload io.Reader = http.NoBody
+	if len(body) > 0 {
+		payload = bytes.NewReader(body)
+	}
 
 	// The client supplies only the path and query; scheme and host are the
 	// configured service's, so the request cannot be steered elsewhere.
 	//nolint:gosec // G704: see above; the path and query are forwarded because the spec requires it
-	authReq, err := http.NewRequestWithContext(ctx, req.Method, f.targetFor(req).String(), http.NoBody)
+	authReq, err := http.NewRequestWithContext(ctx, req.Method, f.targetFor(req).String(), payload)
 	if err != nil {
 		return nil, errors.Wrap(err, "build authorization request")
 	}
 
 	authReq.Host = rawRequestHost(req)
-	// The spec asks for Content-Length: 0 on every authorization request. With
-	// identity encoding Go's HTTP/1.1 client sends it for every method but GET
-	// and HEAD; its HTTP/2 client, used over TLS when the service offers h2,
-	// ignores the field and sends it only for POST, PUT and PATCH. Both
-	// remainders are in limitations.md.
+	// The spec asks for the forwarded body's length, Content-Length: 0 when
+	// none is sent, on every authorization request. A body's length is always
+	// sent. For an empty one, with identity encoding Go's HTTP/1.1 client sends
+	// 0 for every method but GET and HEAD; its HTTP/2 client, used over TLS
+	// when the service offers h2, ignores the field and sends it only for POST,
+	// PUT and PATCH. Both remainders are in limitations.md.
 	authReq.TransferEncoding = []string{"identity"}
 
 	for _, name := range append([]string{"Authorization"}, f.allowedRequest...) {
@@ -257,20 +282,25 @@ func (f *externalAuthFilter) ask(req *http.Request) (*externalAuthAnswer, error)
 	}
 	defer resp.Body.Close()
 
+	err = restoreConnection(resp, sentOn())
+	if err != nil {
+		return nil, err
+	}
+
 	if !headerWithinBounds(resp.Header) {
 		return nil, errExternalAuthAnswer
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxExternalAuthBody+1))
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxExternalAuthBody+1))
 	if err != nil {
 		return nil, errors.Wrap(err, "read authorization answer")
 	}
 
-	if len(body) > maxExternalAuthBody {
+	if len(answer) > maxExternalAuthBody {
 		return nil, errExternalAuthAnswer
 	}
 
-	return &externalAuthAnswer{StatusCode: resp.StatusCode, Header: resp.Header, Body: body}, nil
+	return &externalAuthAnswer{StatusCode: resp.StatusCode, Header: resp.Header, Body: answer}, nil
 }
 
 func (f *externalAuthFilter) targetFor(req *http.Request) *url.URL {
@@ -295,20 +325,24 @@ func headerWithinBounds(header http.Header) bool {
 	return values <= maxExternalAuthHeaderValues && size <= maxExternalAuthHeaderBytes
 }
 
-// admit copies an allowing answer's headers onto req, replacing the client's
-// values of the same name, except the headers the proxy owns and any the
-// answer's Connection header nominates.
+// admit gives every allowed header but those the proxy owns the answer's
+// value or none. The value the request carries when the filter runs, the
+// client's or one an earlier filter set, is removed first, so a header the
+// answer leaves out, or nominates in its Connection header, is dropped.
 func (f *externalAuthFilter) admit(req *http.Request, header http.Header) {
+	for name := range req.Header {
+		canonical := http.CanonicalHeaderKey(name)
+		if f.allowedResponse[canonical] && !externalAuthOwnedHeader(canonical) {
+			delete(req.Header, name)
+		}
+	}
+
 	nominated := connectionNominated(header)
 
 	for name, values := range header {
 		canonical := http.CanonicalHeaderKey(name)
 
-		if externalAuthOwnedHeader(canonical) || nominated[canonical] {
-			continue
-		}
-
-		if f.allowedResponse != nil && !f.allowedResponse[canonical] {
+		if !f.allowedResponse[canonical] || externalAuthOwnedHeader(canonical) || nominated[canonical] {
 			continue
 		}
 
@@ -362,14 +396,7 @@ func externalAuthFailure(req *http.Request) *http.Response {
 		return grpcStatusResponse(codes.PermissionDenied, "external authorization failed")
 	}
 
-	return &http.Response{
-		StatusCode: http.StatusForbidden,
-		Header: http.Header{
-			headerContentType:        {"text/plain; charset=utf-8"},
-			"X-Content-Type-Options": {"nosniff"},
-		},
-		Body: io.NopCloser(strings.NewReader(externalAuthFailureBody)),
-	}
+	return plainResponse(http.StatusForbidden, externalAuthFailureBody)
 }
 
 // grpcStatusResponse is writeGRPCStatus as a response a filter can return.
@@ -390,7 +417,7 @@ func grpcStatusResponse(code codes.Code, message string) *http.Response {
 func collectExternalAuthTransportKeys(keys map[string]bool, filters []RouteFilter) {
 	for idx := range filters {
 		auth := filters[idx].ExternalAuth
-		if filters[idx].Type != FilterExternalAuth || auth == nil {
+		if (filters[idx].Type != FilterExternalAuth && filters[idx].Type != FilterExternalAuthForwardBody) || auth == nil {
 			continue
 		}
 
@@ -399,6 +426,6 @@ func collectExternalAuthTransportKeys(keys map[string]bool, filters []RouteFilte
 			continue
 		}
 
-		keys[transportKey(parsed.Host, BackendProtocolHTTP, auth.TLS, 0)] = true
+		keys[transportKey(parsed.Host, backendProtocolExternalAuth, auth.TLS, 0)] = true
 	}
 }

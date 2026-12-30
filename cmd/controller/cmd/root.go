@@ -81,7 +81,7 @@ func init() {
 	rootCmd.Flags().String("proxy-config-tls-secret", "", "Shared data plane's config API serving certificate Secret in `<namespace>/<name>` form, created and renewed in place by the controller and mounted by the shared proxy. Set together with --proxy-config-ca-secret.")
 	rootCmd.Flags().String("proxy-token-secret", "", "Tunnel-token Secret to watch in `<namespace>/<name>` form; when set, the controller rolls the proxy Deployment whenever the Secret data changes (issue #114). Empty disables the watcher.")
 	rootCmd.Flags().String("proxy-deployment-label", "", "Label selector identifying the proxy Deployment(s) to roll on tunnel-token change, in `key=value` form. Defaults to `app.kubernetes.io/component=proxy` (matches the chart).")
-	rootCmd.Flags().String("proxy-deployment-name", "", "Exact Deployment name to roll on tunnel-token change, within the --proxy-deployment-label matches. The chart always passes its own proxy's name, so a second release's proxy sharing the namespace (which matches the generic label too) is never touched. Empty keeps label-only selection.")
+	rootCmd.Flags().String("proxy-deployment-name", "", "Exact Deployment name to roll on tunnel-token change, within the --proxy-deployment-label matches. The chart passes its own proxy's name when perGatewayDataPlanes.enabled=false, where its namespaced Role may patch only that Deployment, so a second release's proxy sharing the namespace (which matches the generic label too) is not touched. Empty keeps label-only selection.")
 	rootCmd.Flags().String("ws-idle-timeout", "",
 		"Idle bound on an established WebSocket session for per-Gateway data planes (Go duration). "+
 			"Empty leaves the proxy's own 1h default; the shared plane reads the same chart value directly.")
@@ -108,13 +108,15 @@ func init() {
 	rootCmd.Flags().String("hostname-ownership-namespace-selector", "", "Label selector scoping which namespaces are policed (kubectl syntax). Empty polices every namespace (fail-closed).")
 	rootCmd.Flags().String("monitoring-namespace-selector", "", "Label selector (kubectl syntax) for namespaces additionally allowed to reach a per-Gateway proxy's config-API/metrics port in the rendered NetworkPolicy. Empty allows the controller pod only.")
 	rootCmd.Flags().String("controller-pod-selector", "", "Label selector (kubectl syntax) identifying this controller's own pods, AND'd with the controller namespace in the rendered per-Gateway NetworkPolicy. Empty admits the whole controller namespace, which is every pod scheduled there.")
+	rootCmd.Flags().StringSlice("cloudflare-ip-ranges", nil, "Cloudflare edge CIDRs (comma-separated) admitted by the restricted egress policy of per-Gateway data planes whose GatewayClassConfig sets restrictPerGatewayEgress (wired from the chart's networkPolicy.cloudflareIpRanges). Host bits are cleared; with none, or an entry that is not a CIDR, such Gateways are refused with InvalidParameters and the start goes on.")
+	rootCmd.Flags().Bool("shared-proxy-egress-restricted", false, "The shared proxy runs with restricted egress (wired from the chart's proxy.networkPolicy.enabled and proxy.networkPolicy.egressRestricted). A GatewayClass whose dedicated data planes are not restricted by restrictPerGatewayEgress then gets one advisory Warning Event and log line per controller start.")
 	rootCmd.Flags().Bool("render-network-policy", true, "Render the per-Gateway config-API NetworkPolicy (wired from the chart's proxy.networkPolicy.enabled). Set false on strict CNIs where node-sourced kubelet probes are blocked by the policy's namespaceSelector ingress rule; a previously-rendered policy is then deleted.")
 
 	// Distributed tracing (OpenTelemetry). Off by default. When enabled, the
 	// controller instruments its outbound Cloudflare API and proxy config-push
 	// clients and exports spans over OTLP/gRPC.
 	rootCmd.Flags().Bool("tracing-enabled", false, "Enable OpenTelemetry distributed tracing for the controller.")
-	rootCmd.Flags().String("tracing-endpoint", "", "OTLP/gRPC collector endpoint. Bare host:port uses plaintext gRPC; an http:// or https:// prefix selects plaintext vs TLS. Empty defers to the standard OTEL_EXPORTER_OTLP_ENDPOINT variables.")
+	rootCmd.Flags().String("tracing-endpoint", "", "OTLP/gRPC collector endpoint: host:port, http://host:port, https://host:port (TLS), unix:///path, unix-abstract:///name, dns:///host:port or passthrough:///host:port. https:// selects TLS. Empty defers to the standard OTEL_EXPORTER_OTLP_ENDPOINT variables.")
 	rootCmd.Flags().Float64("tracing-sample-rate", 1.0, "Head-sampling probability in [0,1], applied at the trace root via ParentBased(TraceIDRatioBased).")
 
 	_ = viper.BindPFlags(rootCmd.Flags())
@@ -122,7 +124,7 @@ func init() {
 }
 
 // registerDataPlaneScopeFlags registers the installation-level per-Gateway
-// data-plane switch and the Secret cache scope (MIR-1607). The chart wires
+// data-plane switch, the Secret cache scope and the token-delivery form. The chart wires
 // them together with the matching RBAC shape: toggle off = namespaced Secret
 // Roles + scoped cache; on = today's cluster-wide rules.
 func registerDataPlaneScopeFlags() {
@@ -130,6 +132,11 @@ func registerDataPlaneScopeFlags() {
 		"Serve per-Gateway dedicated data planes (GatewayConfig). false refuses Gateways requesting one with "+
 			"Accepted=False/PerGatewayDataPlanesDisabled and skips the infra reconciler entirely -- for installations "+
 			"whose RBAC does not grant the cluster-wide writes dedicated planes need (the chart's perGatewayDataPlanes.enabled=false).")
+	rootCmd.Flags().Bool("proxy-token-from-file", false,
+		"Render per-Gateway data planes with the connector token as a mounted file named by TUNNEL_TOKEN_FILE instead of a "+
+			"TUNNEL_TOKEN env var. Needs a proxy image that supports TUNNEL_TOKEN_FILE; the chart sets it from the same "+
+			"proxy.tunnelTokenFromFile value that shapes the shared plane. The config-API bearer token moves with it, "+
+			"as a mounted file named by PROXY_AUTH_TOKEN_FILE.")
 	rootCmd.Flags().StringSlice("secret-namespaces", nil,
 		"Comma-separated namespaces the controller's Secret cache (informers and cached reads) is restricted to; "+
 			"the controller's own namespace is always included. Set together with namespace-scoped Secret RBAC when "+
@@ -201,13 +208,28 @@ func runController(_ *cobra.Command, _ []string) error {
 	defer cancel()
 
 	shutdownTracing := setupTracing(ctx, logger, tracingEnabled)
-	defer shutdownTracing()
 
 	cfg := controllerConfig(logger, tracingEnabled)
 
-	err = controller.Run(ctx, &cfg)
+	err = runThenFlush(func() error { return controller.Run(ctx, &cfg) }, shutdownTracing)
 
 	return errors.Wrap(err, "failed to run controller")
+}
+
+// runThenFlush flushes only after a clean run. The manager returns an error
+// when it lost its lease or its runnables outlived the grace period: a
+// reconcile may still be writing, so the process has to exit at once
+// instead of waiting on the exporter while another replica leads. A setup
+// error before the manager started loses only the startup spans.
+func runThenFlush(run func() error, flush func()) error {
+	err := run()
+	if err != nil {
+		return err
+	}
+
+	flush()
+
+	return nil
 }
 
 // controllerConfig reads the manager's configuration from the flags.
@@ -238,6 +260,7 @@ func controllerConfig(logger *slog.Logger, tracingEnabled bool) controller.Confi
 		ProxyLogLevel:           viper.GetString("proxy-log-level"),
 		ProxyConfigAPIPort:      viper.GetInt32("proxy-config-api-port"),
 		ProxyAllowXOriginalHost: viper.GetBool("proxy-allow-x-original-host"),
+		ProxyTokenFromFile:      viper.GetBool("proxy-token-from-file"),
 		Tracing:                 tracingEnabled,
 
 		ProxyImage: viper.GetString("proxy-image"),
@@ -251,6 +274,8 @@ func controllerConfig(logger *slog.Logger, tracingEnabled bool) controller.Confi
 		MonitoringNamespaceSelector:        viper.GetString("monitoring-namespace-selector"),
 		ControllerPodSelector:              viper.GetString("controller-pod-selector"),
 		RenderNetworkPolicy:                viper.GetBool("render-network-policy"),
+		CloudflareIPRanges:                 viper.GetStringSlice("cloudflare-ip-ranges"),
+		SharedProxyEgressRestricted:        viper.GetBool("shared-proxy-egress-restricted"),
 	}
 }
 
@@ -265,6 +290,7 @@ func setupTracing(ctx context.Context, logger *slog.Logger, enabled bool) func()
 		SampleRate:  viper.GetFloat64("tracing-sample-rate"),
 		ServiceName: "controller",
 		Version:     version,
+		Logger:      logger,
 	}
 
 	shutdown, err := tracing.Setup(ctx, cfg)
@@ -279,9 +305,9 @@ func setupTracing(ctx context.Context, logger *slog.Logger, enabled bool) func()
 			"endpoint", cfg.Endpoint, "sampleRate", cfg.SampleRate)
 	}
 
-	// Deliberately a fresh context, not derived from the run ctx: this runs at
-	// defer time after SIGTERM has already cancelled the run context, and the
-	// OTLP exporter must still get a window to flush.
+	// Deliberately a fresh context, not derived from the run ctx: this runs
+	// after the manager returns, once SIGTERM has already cancelled the run
+	// context, and the OTLP exporter must still get a window to flush.
 	//nolint:contextcheck // shutdown must outlive the cancelled run context to flush spans
 	return func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), tracingShutdownTimeout)

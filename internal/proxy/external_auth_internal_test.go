@@ -27,28 +27,50 @@ func TestExternalAuthAdmit_SkipsOwnedHeaders(t *testing.T) {
 		"Te", "Trailer", "Upgrade",
 	}
 
-	for _, allowList := range []map[string]bool{nil, {}} {
-		filter := &externalAuthFilter{allowedResponse: allowList}
-		if allowList != nil {
-			for _, name := range owned {
-				filter.allowedResponse[name] = true
-			}
-		}
+	filter := &externalAuthFilter{allowedResponse: map[string]bool{"X-User": true}}
+	for _, name := range owned {
+		filter.allowedResponse[name] = true
+	}
 
-		answer := http.Header{"X-User": {"alice"}}
-		for _, name := range owned {
-			answer[name] = []string{"from-auth"}
+	answer := http.Header{"X-User": {"alice"}, "X-Groups": {"admin"}}
+	for _, name := range owned {
+		answer[name] = []string{"from-auth"}
+	}
+
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "http://app.example.com/", nil)
+	filter.admit(req, answer)
+
+	for _, name := range owned {
+		assert.NotContains(t, req.Header.Values(name), "from-auth", name)
+	}
+
+	assert.Equal(t, "alice", req.Header.Get("X-User"))
+	assert.Empty(t, req.Header.Values("X-Groups"), "an unlisted header is not copied")
+}
+
+// TestExternalAuthAdmit_SkipsConnectionNominatedHeaders pins that a header the
+// answer's own Connection header names is not copied, even when the allow list
+// names it, and that an empty allow list copies nothing.
+func TestExternalAuthAdmit_SkipsConnectionNominatedHeaders(t *testing.T) {
+	t.Parallel()
+
+	for _, allowList := range []map[string]bool{{}, {"X-Hop": true, "X-User": true}} {
+		filter := &externalAuthFilter{allowedResponse: allowList}
+		answer := http.Header{
+			"Connection": {"x-hop"},
+			"X-Hop":      {"from-auth"},
+			"X-User":     {"alice"},
 		}
 
 		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "http://app.example.com/", nil)
 		filter.admit(req, answer)
 
-		for _, name := range owned {
-			assert.NotContains(t, req.Header.Values(name), "from-auth", name)
-		}
+		assert.Empty(t, req.Header.Values("X-Hop"))
 
-		if allowList == nil {
+		if allowList["X-User"] {
 			assert.Equal(t, "alice", req.Header.Get("X-User"))
+		} else {
+			assert.Empty(t, req.Header.Values("X-User"))
 		}
 	}
 }
@@ -113,6 +135,8 @@ func TestValidateExternalAuth(t *testing.T) {
 		{name: "encoded dot-dot prefix", cfg: &ExternalAuthConfig{URL: "http://auth:80", Path: "/check/%2e%2e/admin"}},
 		{name: "encoded query in prefix", cfg: &ExternalAuthConfig{URL: "http://auth:80", Path: "/check%3Fx=1"}},
 		{name: "space in prefix", cfg: &ExternalAuthConfig{URL: "http://auth:80", Path: "/a b"}},
+		{name: "listable response headers", cfg: &ExternalAuthConfig{URL: "http://auth:80", AllowedResponseHeaders: []string{"X-User", "Content-Type"}}, ok: true},
+		{name: "control response header", cfg: &ExternalAuthConfig{URL: "http://auth:80", AllowedResponseHeaders: []string{"X-User", "te"}}},
 	}
 
 	for _, tt := range tests {
@@ -137,6 +161,7 @@ func TestExternalAuthTransportSurvivesThePrune(t *testing.T) {
 
 	plain := &ExternalAuthConfig{URL: "http://rule-auth:9000"}
 	tls := &ExternalAuthConfig{URL: "https://tls-auth:9443", TLS: &BackendTLSConfig{ServerName: "tls-auth"}}
+	forwarding := &ExternalAuthConfig{URL: "http://body-auth:9000", ForwardBodyMaxSize: 1024}
 
 	router := NewRouter()
 	handler := NewHandler(router)
@@ -149,15 +174,31 @@ func TestExternalAuthTransportSurvivesThePrune(t *testing.T) {
 			Filters: []RouteFilter{
 				{Type: FilterExternalAuth, ExternalAuth: plain},
 				{Type: FilterExternalAuth, ExternalAuth: tls},
+				{Type: FilterExternalAuthForwardBody, ExternalAuth: forwarding},
 			},
 		}},
 	}))
 
 	for _, key := range []string{
-		transportKey("rule-auth:9000", BackendProtocolHTTP, nil, 0),
-		transportKey("tls-auth:9443", BackendProtocolHTTP, tls.TLS, 0),
+		transportKey("rule-auth:9000", backendProtocolExternalAuth, nil, 0),
+		transportKey("tls-auth:9443", backendProtocolExternalAuth, tls.TLS, 0),
+		transportKey("body-auth:9000", backendProtocolExternalAuth, nil, 0),
 	} {
 		_, pooled := handler.transports.Load(key)
 		assert.True(t, pooled, key)
 	}
+}
+
+func TestExternalAuthAdmit_RemovesListedHeadersInAnyCase(t *testing.T) {
+	t.Parallel()
+
+	filter := &externalAuthFilter{allowedResponse: map[string]bool{"X-User": true, headerXFF: true}}
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "http://app.example.com/", nil)
+	req.Header["x-user"] = []string{"admin"}
+	req.Header["X-User"] = []string{"root"}
+	req.Header[headerXFF] = []string{"192.0.2.1"}
+
+	filter.admit(req, http.Header{})
+
+	assert.Equal(t, http.Header{headerXFF: {"192.0.2.1"}}, req.Header)
 }

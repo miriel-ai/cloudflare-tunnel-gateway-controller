@@ -342,12 +342,12 @@ func (f fakeRegisterer) MustRegister(...prometheus.Collector) {
 
 func (f fakeRegisterer) Unregister(prometheus.Collector) bool { return false }
 
-// TestRetrySafeRegisterer_SwallowsAlreadyRegistered pins the core behavior:
+// TestRetrySafeRegisterer_DuplicateDoesNotPanic pins the core behavior:
 // registering a fresh collector describing an already-registered metric
 // (same name/labels, different object -- exactly what a second
 // buildOrchestrator call produces) must not panic. Uses its own local
 // registry, not prometheus.DefaultRegisterer, so it is safe to parallelize.
-func TestRetrySafeRegisterer_SwallowsAlreadyRegistered(t *testing.T) {
+func TestRetrySafeRegisterer_DuplicateDoesNotPanic(t *testing.T) {
 	t.Parallel()
 
 	reg := prometheus.NewRegistry()
@@ -360,7 +360,7 @@ func TestRetrySafeRegisterer_SwallowsAlreadyRegistered(t *testing.T) {
 	})
 }
 
-// TestRetrySafeRegisterer_PanicsOnNonDuplicateError pins that the swallow is
+// TestRetrySafeRegisterer_PanicsOnNonDuplicateError pins that the tolerance is
 // scoped to AlreadyRegisteredError specifically: a genuine registration
 // failure (invalid descriptor, inconsistent labels, etc.) must still panic,
 // matching MustRegister's documented contract, not be silently dropped. Uses
@@ -424,6 +424,7 @@ const (
 	logBootstrapRetry        = "tunnel bootstrap dial failed, retrying"
 	logRegistrationRejected  = "the edge rejected this connector's registration, retrying"
 	registrationRejectedHint = "check the tunnel token and that the tunnel still exists"
+	logConnectionLimit       = "the tunnel is at its connection limit, retrying"
 )
 
 // retryLogFor drives startTunnelWithRetry with dial failing twice with err and
@@ -490,6 +491,25 @@ func TestStartTunnelWithRetry_RetryableRegistrationErrorKeepsGenericLog(t *testi
 	assert.Equal(t, int32(3), calls)
 	assert.Equal(t, 2, strings.Count(logged, logBootstrapRetry))
 	assert.NotContains(t, logged, logRegistrationRejected)
+}
+
+// TestStartTunnelWithRetry_ConnectionLimitRejectionNamesTheLimit pins that a
+// registration the edge refuses because the tunnel already has as many
+// connections as it allows is retried, and logged as a connection-limit problem
+// rather than sent to the token check: the token is fine, a slot frees up only
+// when another connector of the same tunnel goes away.
+func TestStartTunnelWithRetry_ConnectionLimitRejectionNamesTheLimit(t *testing.T) {
+	limited := errors.Wrap(connection.ServerRegisterTunnelError{
+		Cause:     connection.ErrRateLimitExceeded,
+		Permanent: true,
+	}, "initialize supervisor")
+
+	calls, logged := retryLogFor(t, limited)
+
+	assert.Equal(t, int32(3), calls, "a connection-limit rejection must still be retried")
+	assert.Equal(t, 2, strings.Count(logged, logConnectionLimit))
+	assert.NotContains(t, logged, registrationRejectedHint)
+	assert.NotContains(t, logged, logBootstrapRetry)
 }
 
 // rpcTransportError stands in for a registration RPC that failed in transport. It

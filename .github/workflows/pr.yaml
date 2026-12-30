@@ -112,7 +112,7 @@ jobs:
         # `version: latest` would invalidate the cache on every upstream
         # release. The action also persists ~/.cache/golangci-lint
         # automatically when version is pinned (see action docs).
-        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         # A run without a warm cache peaks near 17 GB unbounded, more than
         # the 16 GB runner has, and the runner dies mid-step. The soft limit
         # keeps it near 9 GB at the cost of extra GC time, which a 5m
@@ -258,7 +258,7 @@ jobs:
         run: go test -race -tags conformance -skip '^TestGatewayAPIConformance$' ./test/conformance/
 
       - name: Upload coverage
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           files: ./coverage.out
           flags: unittests
@@ -655,7 +655,7 @@ jobs:
 
           # Artifact Hub CLI, extracted from the upstream image.
           # renovate: datasource=docker depName=artifacthub/ah
-          AH_IMAGE="artifacthub/ah:v1.25.0@sha256:9933780f59b74b630a4053c7198d5a0efae7fe4f0461e547b22e0978f3c849a9"
+          AH_IMAGE="artifacthub/ah:v1.26.0@sha256:249378911ce2e67316f011d0a4cb07cf6f47f724a507187d1d8e6e4ca0ace103"
           docker create --name ah-tmp "${AH_IMAGE}"
           sudo docker cp ah-tmp:/usr/local/bin/ah /usr/local/bin/ah
           docker rm ah-tmp
@@ -731,7 +731,7 @@ jobs:
       - name: Install yq
         run: |
           # renovate: datasource=docker depName=mikefarah/yq
-          YQ_IMAGE="mikefarah/yq:4.54.3@sha256:7834187596ad56fd5a81436114e0b0b9dd54c91bb43946d1f7145b2be5f9c3d2"
+          YQ_IMAGE="mikefarah/yq:4.55.1@sha256:fa87b3ad7c976c0bed64906caf15d7038da29b47d70259a613aa7694de6dc71b"
           docker create --name yq-tmp "${YQ_IMAGE}"
           sudo docker cp yq-tmp:/usr/bin/yq /usr/local/bin/yq
           docker rm yq-tmp
@@ -739,6 +739,9 @@ jobs:
 
       - name: Template Chart with released values (--reuse-values)
         run: ./hack/chart-reuse-values.sh
+
+      - name: Template Chart with each example values file
+        run: ./hack/chart-examples.sh
 
       - name: Validate helm-docs
         uses: ./.github/actions/validate-helm-docs
@@ -769,7 +772,7 @@ jobs:
       - name: Install yq
         run: |
           # renovate: datasource=docker depName=mikefarah/yq
-          YQ_IMAGE="mikefarah/yq:4.54.3@sha256:7834187596ad56fd5a81436114e0b0b9dd54c91bb43946d1f7145b2be5f9c3d2"
+          YQ_IMAGE="mikefarah/yq:4.55.1@sha256:fa87b3ad7c976c0bed64906caf15d7038da29b47d70259a613aa7694de6dc71b"
           docker create --name yq-tmp "${YQ_IMAGE}"
           sudo docker cp yq-tmp:/usr/bin/yq /usr/local/bin/yq
           docker rm yq-tmp

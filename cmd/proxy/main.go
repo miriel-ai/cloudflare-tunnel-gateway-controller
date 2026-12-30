@@ -146,8 +146,9 @@ func configAPIAuthFor(tunnelToken string) configAPIAuth {
 }
 
 // errTunnelTokenEmpty is the sentinel resolveTunnelToken returns when
-// TUNNEL_TOKEN is set but empty, or when the TUNNEL_TOKEN_FILE file holds
-// nothing.
+// TUNNEL_TOKEN is set but empty. A TUNNEL_TOKEN_FILE file that holds nothing
+// returns a *tunnelTokenFileEmptyError instead, which matches this sentinel
+// through errors.Is.
 var errTunnelTokenEmpty = errors.New("TUNNEL_TOKEN is set but empty")
 
 // errTunnelTokenFileEmpty is the sentinel for TUNNEL_TOKEN_FILE set to an
@@ -158,17 +159,34 @@ var errTunnelTokenFileEmpty = errors.New("TUNNEL_TOKEN_FILE is set but empty")
 // TUNNEL_TOKEN_FILE both being set.
 var errTunnelTokenAmbiguous = errors.New("TUNNEL_TOKEN and TUNNEL_TOKEN_FILE are both set; configure exactly one")
 
+// tunnelTokenFileEmptyError reports a TUNNEL_TOKEN_FILE that names a file
+// holding no token. It is errTunnelTokenEmpty for errors.Is, but says what
+// is actually wrong: TUNNEL_TOKEN is not set in this case, so the sentinel's
+// own text would misdirect whoever reads the pod log.
+type tunnelTokenFileEmptyError struct {
+	path string
+}
+
+func (e *tunnelTokenFileEmptyError) Error() string {
+	return fmt.Sprintf("TUNNEL_TOKEN_FILE %s holds no token", e.path)
+}
+
+func (e *tunnelTokenFileEmptyError) Is(target error) bool {
+	return target == errTunnelTokenEmpty
+}
+
 // resolveTunnelToken reads the connector token and reports whether tunnel
 // mode was asked for. Neither variable set selects standalone mode, which is
 // how it is requested.
 //
 // Two delivery paths, exactly one of which may be configured:
-//   - TUNNEL_TOKEN_FILE names a file holding the token — the chart's path: a
-//     mounted Secret, like upstream cloudflared's --token-file, so the token
-//     never sits in the process environment (readable via /proc/<pid>/environ
-//     and routinely captured by crash dumps and debug tooling);
-//   - TUNNEL_TOKEN carries the value directly, kept for hand-built
-//     deployments and local runs.
+//   - TUNNEL_TOKEN carries the value directly: what the chart and the
+//     per-Gateway renderer set by default, and what local runs use;
+//   - TUNNEL_TOKEN_FILE names a file holding the token, like upstream
+//     cloudflared's --token-file. The chart and the renderer opt into it
+//     with proxy.tunnelTokenFromFile / --proxy-token-from-file, and it also
+//     suits hand-built deployments: a mounted Secret keeps the token out of
+//     the process environment (readable via /proc/<pid>/environ).
 //
 // Set but empty — either variable, or an empty file — is refused. The run
 // mode is chosen on the token being non-empty, so an empty one does not
@@ -212,7 +230,7 @@ func readTunnelTokenFile(path string) (string, error) {
 
 	token := strings.TrimSpace(string(data))
 	if token == "" {
-		return "", fmt.Errorf("%w: %s holds no token", errTunnelTokenEmpty, path)
+		return "", &tunnelTokenFileEmptyError{path: path}
 	}
 
 	return token, nil
@@ -258,6 +276,7 @@ func tracingConfigFromEnv(logger *slog.Logger) tracing.Config {
 		SampleRate:  parseTracingSampleRate(logger),
 		ServiceName: "proxy",
 		Version:     Version,
+		Logger:      logger,
 	}
 }
 

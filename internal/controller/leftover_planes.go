@@ -7,6 +7,7 @@ import (
 	"github.com/cockroachdb/errors"
 	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -18,7 +19,7 @@ import (
 )
 
 // addLeftoverPlaneWarning registers a one-shot startup check for an
-// installation that disabled per-Gateway data planes (MIR-1607): a dedicated
+// installation that disabled per-Gateway data planes: a dedicated
 // proxy Deployment rendered BEFORE the switch cannot be torn down now — the
 // infra reconciler is off and the write RBAC is withdrawn — and its tunnel
 // connector keeps serving the plane's last-pushed routes while the owning
@@ -38,13 +39,13 @@ func addLeftoverPlaneWarning(mgr ctrl.Manager, controllerName string) error {
 	err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		logger := log.FromContext(ctx).WithName("leftover-planes")
 
-		leftovers, listErr := leftoverDedicatedPlanes(ctx, mgr.GetClient(), controllerName)
-		if listErr != nil {
-			// Reported, not fatal: failing the whole manager over a warning
-			// scan would take the shared plane down with it.
-			logger.Error(listErr, "could not check for leftover dedicated data planes")
-
-			return nil
+		// The scan can return what it found AND an error for the entries it
+		// could not check, so log the error and still report the leftovers.
+		// Reported, not fatal: failing the whole manager over a warning scan
+		// would take the shared plane down with it.
+		leftovers, scanErr := leftoverDedicatedPlanes(ctx, mgr.GetClient(), controllerName)
+		if scanErr != nil {
+			logger.Error(scanErr, "could not check every candidate for leftover dedicated data planes")
 		}
 
 		for _, plane := range leftovers {
@@ -65,13 +66,23 @@ func addLeftoverPlaneWarning(mgr ctrl.Manager, controllerName string) error {
 // controlled by a Gateway that still exists and whose GatewayClass carries
 // controllerName. A Deployment whose owning Gateway is already deleted is
 // skipped — ownerRef GC collects it, so there is nothing to act on.
+//
+// The result is partial on error. The returned error is nil only when every
+// candidate was checked. A failed List returns no leftovers and the wrapped
+// error. A failure on one Deployment (reading its owner or classifying the
+// owner's class) skips that entry and keeps scanning: the result then holds
+// every leftover that could be confirmed, and the error joins one failure per
+// skipped entry. Callers must use both values.
 func leftoverDedicatedPlanes(ctx context.Context, cli client.Client, controllerName string) ([]string, error) {
 	var deployments appsv1.DeploymentList
 	if err := cli.List(ctx, &deployments, client.HasLabels{render.GatewayLabel}); err != nil {
 		return nil, errors.Wrap(err, "listing rendered proxy Deployments")
 	}
 
-	var leftovers []string
+	var (
+		leftovers []string
+		skipped   []error
+	)
 
 	for i := range deployments.Items {
 		dep := &deployments.Items[i]
@@ -79,7 +90,12 @@ func leftoverDedicatedPlanes(ctx context.Context, cli client.Client, controllerN
 			continue
 		}
 
-		owner := metav1GetControllerName(dep)
+		ref := metav1.GetControllerOfNoCopy(dep)
+		if ref == nil {
+			continue // controlledByGateway guarantees one; stay nil-safe.
+		}
+
+		owner := ref.Name
 
 		var gateway gatewayv1.Gateway
 		if err := cli.Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: owner}, &gateway); err != nil {
@@ -87,12 +103,25 @@ func leftoverDedicatedPlanes(ctx context.Context, cli client.Client, controllerN
 				continue // Gateway gone: ownerRef GC collects the plane.
 			}
 
-			return nil, errors.Wrapf(err, "reading the owning Gateway %s/%s", dep.Namespace, owner)
+			skipped = append(skipped, errors.Wrapf(err, "reading the owning Gateway %s/%s of Deployment %s/%s",
+				dep.Namespace, owner, dep.Namespace, dep.Name))
+
+			continue
+		}
+
+		// Owner references identify the owner by UID. A Gateway recreated
+		// under the same name is not this plane's owner; the deleted one was,
+		// and ownerRef GC collects its plane.
+		if gateway.UID != ref.UID {
+			continue
 		}
 
 		managed, err := gatewayIsManaged(ctx, cli, controllerName, &gateway)
 		if err != nil {
-			return nil, errors.Wrapf(err, "classifying the owning Gateway %s/%s", dep.Namespace, owner)
+			skipped = append(skipped, errors.Wrapf(err, "classifying the owning Gateway %s/%s of Deployment %s/%s",
+				dep.Namespace, owner, dep.Namespace, dep.Name))
+
+			continue
 		}
 
 		if !managed {
@@ -104,18 +133,5 @@ func leftoverDedicatedPlanes(ctx context.Context, cli client.Client, controllerN
 
 	sort.Strings(leftovers)
 
-	return leftovers, nil
-}
-
-// metav1GetControllerName names a Deployment's controlling owner; callers
-// check controlledByGateway first, so the owner exists.
-func metav1GetControllerName(dep *appsv1.Deployment) string {
-	for i := range dep.OwnerReferences {
-		ref := &dep.OwnerReferences[i]
-		if ref.Controller != nil && *ref.Controller {
-			return ref.Name
-		}
-	}
-
-	return "unknown"
+	return leftovers, errors.Join(skipped...)
 }

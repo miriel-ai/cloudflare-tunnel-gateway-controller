@@ -1,4 +1,18 @@
 suite: test deployment
+# To assert that a flag is absent, run notMatchRegex over args[*] with
+# ^--<flag>(=|$), so the flag is caught with or without a value. The *Raw
+# assertions read only raw output such as NOTES.txt and pass on any YAML
+# template, and notContains matches a string element only whole, even
+# with any: true.
+#
+# To assert that a flag does not carry a value, match every spelling the
+# controller reads the same way, over args[*]: a bool flag is true bare or
+# with any strconv.ParseBool true value, so use
+# ^--<flag>(=(1|t|T|TRUE|true|True))?$. The controller also reads every flag
+# from CF_<FLAG> (viper AutomaticEnv), so add notMatchRegex over env[*].name
+# for that name. contains proves only membership: the last occurrence of a
+# flag wins, and a repeated string-slice flag appends, so a contains on the
+# wanted value needs a notMatchRegex on the unwanted one beside it.
 templates:
   - deployment.yaml
 tests:
@@ -359,9 +373,9 @@ tests:
   - it: should not include cluster-domain flag when empty (auto-detection)
     asserts:
       - template: deployment.yaml
-        notContains:
-          path: spec.template.spec.containers[0].args
-          content: "--cluster-domain="
+        notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--cluster-domain(=|$)
 
   - it: should use default log level
     asserts:
@@ -606,9 +620,9 @@ tests:
   - it: should not pass the removed --gateway-class-name flag
     asserts:
       - template: deployment.yaml
-        notContains:
-          path: spec.template.spec.containers[0].args
-          content: "--gateway-class-name"
+        notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--gateway-class-name(=|$)
 
   # Proxy endpoint tests. The chart stops at ".svc" and the controller appends
   # the cluster domain it resolved, so an auto-detected domain and the push URL
@@ -623,9 +637,9 @@ tests:
           path: spec.template.spec.containers[0].args
           content: "--proxy-endpoints=https://RELEASE-NAME-cloudflare-tunnel-gateway-controlle-proxy-headless.NAMESPACE.svc:8900/config"
       - template: deployment.yaml
-        notContains:
-          path: spec.template.spec.containers[0].args
-          content: "--proxy-endpoints=https://RELEASE-NAME-cloudflare-tunnel-gateway-controlle-proxy-headless.NAMESPACE.svc.cluster.local:8900/config"
+        notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--proxy-endpoints(=.*\\.svc\\.[^:/]|$)"
 
   - it: should hand a configured clusterDomain to the controller rather than the endpoint
     set:
@@ -644,17 +658,55 @@ tests:
           content: "--cluster-domain=custom.local"
 
   # Leader election tests
-  - it: should not enable leader election by default
+  - it: should enable leader election by default with a lease named after the release
+    release:
+      name: rel
+      namespace: rel-ns
     asserts:
       - template: deployment.yaml
-        notContains:
+        contains:
           path: spec.template.spec.containers[0].args
           content: "--leader-elect=true"
+      - template: deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--leader-election-name=rel-cloudflare-tunnel-gateway-controller-leader"
+      - template: deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--leader-election-namespace=rel-ns"
 
-  - it: should enable leader election when configured
+  - it: should give two releases in one namespace different leases
+    release:
+      name: other
+      namespace: rel-ns
+    asserts:
+      - template: deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--leader-election-name=other-cloudflare-tunnel-gateway-controller-leader"
+
+  - it: should not enable leader election when disabled
     set:
       leaderElection:
-        enabled: true
+        enabled: false
+    asserts:
+      - template: deployment.yaml
+        notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--leader-elect(=(1|t|T|TRUE|true|True))?$"
+      - template: deployment.yaml
+        notMatchRegex:
+          path: spec.template.spec.containers[0].env[*].name
+          pattern: "^CF_LEADER_ELECT$"
+      - template: deployment.yaml
+        notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--leader-election-"
+
+  - it: should keep an explicitly configured lease name and namespace
+    set:
+      leaderElection:
         leaseName: "my-lease"
         namespace: "my-namespace"
     asserts:
@@ -666,6 +718,10 @@ tests:
         contains:
           path: spec.template.spec.containers[0].args
           content: "--leader-election-name=my-lease"
+      - template: deployment.yaml
+        notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--leader-election-name=.*-cloudflare-tunnel-gateway-controller-leader$"
       - template: deployment.yaml
         contains:
           path: spec.template.spec.containers[0].args
@@ -687,6 +743,68 @@ tests:
         contains:
           path: spec.template.spec.containers[0].args
           content: "--proxy-token-secret=cloudflare-tunnel-system/cloudflare-tunnel-token"
+
+  - it: should NOT pass --proxy-deployment-name at the default
+    # A pinned controller image older than the flag would refuse to start.
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: cloudflare-tunnel-token
+    asserts:
+      - template: deployment.yaml
+        notContains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-deployment-name=RELEASE-NAME-cloudflare-tunnel-gateway-controller-proxy"
+
+  - it: should name the proxy Deployment the token rotation targets with --proxy-deployment-name when the planes are off
+    # The generic component=proxy label also matches another release's proxy in
+    # the same namespace, so the controller rolls only the Deployment named
+    # here; the release-namespace Role the planes-off mode installs is scoped
+    # to that name.
+    set:
+      perGatewayDataPlanes:
+        enabled: false
+      proxy:
+        tunnelTokenSecretRef:
+          name: cloudflare-tunnel-token
+    asserts:
+      - template: deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-deployment-name=RELEASE-NAME-cloudflare-tunnel-gateway-controller-proxy"
+
+  - it: should keep --proxy-deployment-name equal to the proxy Deployment name under fullnameOverride
+    set:
+      fullnameOverride: custom
+      perGatewayDataPlanes:
+        enabled: false
+      proxy:
+        tunnelTokenSecretRef:
+          name: cloudflare-tunnel-token
+    asserts:
+      - template: deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-deployment-name=custom-proxy"
+
+  - it: should pass --proxy-token-from-file when tunnelTokenFromFile is set
+    # The controller renders per-Gateway planes from this flag; it must come
+    # from the same value as the shared proxy's token wiring so they agree.
+    set:
+      proxy:
+        tunnelTokenFromFile: true
+    asserts:
+      - template: deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-token-from-file=true"
+
+  - it: should NOT pass --proxy-token-from-file by default
+    asserts:
+      - template: deployment.yaml
+        notContains:
+          path: spec.template.spec.containers[0].args
+          content: "--proxy-token-from-file=true"
 
   - it: should pass --tunnel-protocol to the controller
     set:
@@ -823,7 +941,11 @@ tests:
       - template: deployment.yaml
         notMatchRegex:
           path: spec.template.spec.containers[0].args[*]
-          pattern: "^--tracing-endpoint="
+          pattern: "^--tracing-endpoint(=|$)"
+      - template: deployment.yaml
+        notMatchRegex:
+          path: spec.template.spec.containers[0].env[*].name
+          pattern: "^CF_TRACING_ENDPOINT$"
       - template: deployment.yaml
         contains:
           path: spec.template.spec.containers[0].args
@@ -834,9 +956,12 @@ tests:
   # knob, two independent enforcement points.
   - it: should not pass hostname-ownership flags by default
     asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: "--hostname-ownership-enforce=true"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--hostname-ownership-enforce(=(1|t|T|TRUE|true|True))?$"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[*].name
+          pattern: "^CF_HOSTNAME_OWNERSHIP_ENFORCE$"
 
   - it: should pass hostname-ownership flags when the policy is enabled
     set:
@@ -909,10 +1034,9 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--hostname-ownership-enforce=true"
-      # Raw-output regex, not an exact-element notContains: the latter would
-      # still pass if the flag rendered WITH a value.
-      - notMatchRegexRaw:
-          pattern: hostname-ownership-namespace-selector
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--hostname-ownership-namespace-selector(=|$)
 
   # The controller passes the monitoring-namespace selector to the per-Gateway
   # NetworkPolicy renderer; it is wired from proxy.networkPolicy.
@@ -930,10 +1054,9 @@ tests:
 
   - it: should omit the monitoring-namespace selector flag when empty
     asserts:
-      # Raw-output regex: an exact-element notContains would still pass if the
-      # flag rendered WITH a value.
-      - notMatchRegexRaw:
-          pattern: monitoring-namespace-selector
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--monitoring-namespace-selector(=|$)
 
   # proxy.networkPolicy.enabled gates the per-Gateway NetworkPolicy the
   # controller renders, not just the chart's shared-proxy policy — so it must
@@ -954,6 +1077,58 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--render-network-policy=false"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--render-network-policy(=(1|t|T|TRUE|true|True))?$"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[*].name
+          pattern: "^CF_RENDER_NETWORK_POLICY$"
+
+  # networkPolicy.cloudflareIpRanges is the one source of the Cloudflare
+  # ranges: the shared-proxy policy ranges over it, and the controller renders
+  # the per-Gateway planes' edge rule from this flag. IPv4 first, then IPv6.
+  - it: should pass the default Cloudflare ranges to the controller
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--cloudflare-ip-ranges=173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/15,104.16.0.0/13,104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,2400:cb00::/32,2606:4700::/32,2803:f800::/32,2405:b500::/32,2405:8100::/32,2a06:98c0::/29,2c0f:f248::/32"
+
+  - it: should pass custom Cloudflare ranges to the controller verbatim
+    set:
+      networkPolicy:
+        cloudflareIpRanges:
+          ipv4:
+            - 198.51.100.0/24
+          ipv6:
+            - 2001:db8::/32
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--cloudflare-ip-ranges=198.51.100.0/24,2001:db8::/32"
+
+  - it: should pass IPv4-only Cloudflare ranges without an empty entry
+    set:
+      networkPolicy:
+        cloudflareIpRanges:
+          ipv4:
+            - 198.51.100.0/24
+          ipv6: []
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--cloudflare-ip-ranges=198.51.100.0/24"
+
+  # An empty flag would reach the controller as one empty entry, which it
+  # refuses as a range it cannot parse; no ranges at all is a valid start.
+  - it: should omit the Cloudflare ranges flag when both lists are empty
+    set:
+      networkPolicy:
+        cloudflareIpRanges:
+          ipv4: []
+          ipv6: []
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].args[?(@ =~ /cloudflare-ip-ranges/)]
 
   # The controller scopes per-Gateway NetworkPolicies to its own namespace, so
   # it must learn that namespace reliably — via the downward API, not the
@@ -1010,10 +1185,9 @@ tests:
 
   - it: should never set --proxy-auth-token or a PROXY_AUTH_TOKEN secretKeyRef on the controller's own pod (would risk deadlocking it)
     asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          any: true
-          content: "--proxy-auth-token=$(PROXY_AUTH_TOKEN)"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--proxy-auth-token(=|$)
       - notContains:
           path: spec.template.spec.containers[0].env
           any: true
@@ -1033,14 +1207,15 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--proxy-auth-secret-key=my-key"
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          any: true
-          content: "--proxy-auth-secret-generate=true"
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          any: true
-          content: "--proxy-auth-token=$(PROXY_AUTH_TOKEN)"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--proxy-auth-secret-generate(=(1|t|T|TRUE|true|True))?$"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].env[*].name
+          pattern: "^CF_PROXY_AUTH_SECRET_GENERATE$"
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--proxy-auth-token(=|$)
       - notContains:
           path: spec.template.spec.containers[0].env
           any: true
@@ -1122,6 +1297,14 @@ tests:
         contains:
           path: spec.template.spec.containers[0].args
           content: "--render-network-policy=false"
+      - template: deployment.yaml
+        notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--render-network-policy(=(1|t|T|TRUE|true|True))?$"
+      - template: deployment.yaml
+        notMatchRegex:
+          path: spec.template.spec.containers[0].env[*].name
+          pattern: "^CF_RENDER_NETWORK_POLICY$"
 
   # Same shape as --ws-idle-timeout: the controller renders the proxy log
   # level onto per-Gateway data planes.

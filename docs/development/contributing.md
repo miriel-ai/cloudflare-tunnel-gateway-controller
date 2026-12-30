@@ -22,6 +22,8 @@ Be respectful and constructive in all interactions. We welcome contributors of a
 4. Ensure tests pass and linting is clean
 5. Submit a pull request
 
+Unless one of its labels exempts it, an issue or pull request with no activity for 60 days is labelled `lifecycle/stale` and closed 14 days later. Any comment or push resets the clock; a maintainer can label an item `lifecycle/frozen` to keep it open.
+
 ## Development Setup
 
 See [Setup](setup.md) for detailed instructions.
@@ -44,7 +46,7 @@ Before pushing, run the checks for the files you changed. CI runs these checks a
 | --- | --- | --- |
 | `*.go` | `go test -race ./...` and `make lint` | `make ci-go` |
 | `api/v1alpha1/**` | `make generate`, committing the regenerated deepcopy code, chart CRDs and `docs/reference/api.md` | `make verify-generated` |
-| `charts/**` | `helm unittest`, `helm lint`, `./hack/chart-reuse-values.sh` and `make helm-docs`, which builds the helm-docs pinned in `hack/tools/go.mod`, committing the regenerated chart README | `make ci-helm` |
+| `charts/**` | `helm unittest`, `helm lint`, `./hack/chart-reuse-values.sh`, `./hack/chart-examples.sh` and `make helm-docs`, which builds the helm-docs pinned in `hack/tools/go.mod`, committing the regenerated chart README | `make ci-helm` |
 | `**/*.md` | `markdownlint-cli2 '**/*.md'` and `./hack/check-doc-links.sh` | `make lint-md` runs markdownlint only |
 | `docs/**` | `mkdocs build --strict` | `make ci-docs` |
 

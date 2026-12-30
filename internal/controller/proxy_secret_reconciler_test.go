@@ -19,6 +19,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+
+	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/logging"
 )
 
 // TestNewProxySecretReconciler_ParseShapes pins the input-validation
@@ -595,11 +597,12 @@ func staleProxyDeployment(ns, name string) *appsv1.Deployment {
 	}
 }
 
-// TestProxySecretReconciler_DeploymentNameSkipsForeignRelease pins the
-// targeting MIR-1607 needs: the generic component=proxy label also matches
-// any OTHER release's proxy sharing the namespace, which is that release's to
+// TestProxySecretReconciler_DeploymentNameSkipsForeignRelease pins that a
+// reconciler given a proxy Deployment name leaves every other proxy alone: the
+// generic component=proxy label also matches any OTHER release's proxy
+// sharing the namespace, which is that release's to
 // roll — and under the namespace-scoped RBAC, Forbidden to patch. With
-// --proxy-deployment-name set (the chart always sets it), the foreign
+// --proxy-deployment-name set (the chart sets it with the planes off), the foreign
 // Deployment is never touched at all — identified by NAME, not by swallowing
 // its Forbidden — so it can neither starve our roll nor absorb our revision.
 func TestProxySecretReconciler_DeploymentNameSkipsForeignRelease(t *testing.T) {
@@ -756,4 +759,128 @@ func TestProxySecretReconciler_NonForbiddenPatchErrorStillFails(t *testing.T) {
 		NamespacedName: types.NamespacedName{Namespace: ns, Name: secret},
 	})
 	require.Error(t, err, "a patch failure must propagate for retry")
+}
+
+// TestProxySecretReconciler_FailedPatchDoesNotStopTheRoll pins that one
+// Deployment whose patch fails does not keep the rotated token from the other
+// matching Deployments: every one is attempted, and the failure is still
+// returned so the reconcile retries.
+func TestProxySecretReconciler_FailedPatchDoesNotStopTheRoll(t *testing.T) {
+	t.Parallel()
+
+	const (
+		ns     = "shared-ns"
+		secret = "tunnel-token"
+	)
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, appsv1.AddToScheme(scheme))
+
+	tokenSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: secret, Namespace: ns},
+		Data:       map[string][]byte{"tunnel-token": []byte("rotated-jwt")},
+	}
+
+	// The fake client lists by name, so proxy-a is attempted first.
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(tokenSecret, staleProxyDeployment(ns, "proxy-a"), staleProxyDeployment(ns, "proxy-b")).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				if obj.GetName() == "proxy-a" {
+					return apierrors.NewServiceUnavailable("etcd is having a day")
+				}
+
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+
+	r := &ProxySecretReconciler{
+		Client:               fakeClient,
+		TokenSecretNamespace: ns,
+		TokenSecretName:      secret,
+		DeploymentLabelKey:   "app.kubernetes.io/component",
+		DeploymentLabelValue: "proxy",
+	}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: ns, Name: secret},
+	})
+	require.Error(t, err, "the failed patch must still propagate for retry")
+	assert.Contains(t, err.Error(), "shared-ns/proxy-a")
+	assert.True(t, apierrors.IsServiceUnavailable(err), "the original cause stays matchable")
+
+	var rolled appsv1.Deployment
+	require.NoError(t, fakeClient.Get(context.Background(),
+		types.NamespacedName{Namespace: ns, Name: "proxy-b"}, &rolled))
+	assert.Equal(t, hashSecretData(tokenSecret.Data), rolled.Spec.Template.Annotations[tokenRevisionAnnotation],
+		"the second Deployment must be rolled despite the first one's failure")
+}
+
+// TestProxySecretReconciler_DeploymentNameWithoutMatchWarns pins that a roll
+// which cannot happen is visible: with --proxy-deployment-name set, a rotation
+// that finds no label-matching Deployment of that name patches nothing, and
+// without a Warn the rotation silently never reaches the proxy.
+func TestProxySecretReconciler_DeploymentNameWithoutMatchWarns(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name           string
+		deploymentName string
+		existing       []string
+		wantWarn       bool
+	}{
+		{name: "named target is absent", deploymentName: "ours", existing: []string{"foreign"}, wantWarn: true},
+		{name: "no proxy Deployments at all", deploymentName: "ours", existing: nil, wantWarn: true},
+		{name: "named target is present", deploymentName: "ours", existing: []string{"foreign", "ours"}, wantWarn: false},
+		{name: "no name configured", deploymentName: "", existing: []string{"foreign"}, wantWarn: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			const (
+				ns     = "shared-ns"
+				secret = "tunnel-token"
+			)
+
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, appsv1.AddToScheme(scheme))
+
+			objs := []client.Object{&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: secret, Namespace: ns},
+				Data:       map[string][]byte{"tunnel-token": []byte("jwt")},
+			}}
+			for _, name := range tt.existing {
+				objs = append(objs, staleProxyDeployment(ns, name))
+			}
+
+			r := &ProxySecretReconciler{
+				Client:               fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(),
+				TokenSecretNamespace: ns,
+				TokenSecretName:      secret,
+				DeploymentLabelKey:   "app.kubernetes.io/component",
+				DeploymentLabelValue: "proxy",
+				DeploymentName:       tt.deploymentName,
+			}
+
+			logger, logs := logging.TestLogger(t)
+
+			_, err := r.Reconcile(logging.WithLogger(context.Background(), logger), ctrl.Request{
+				NamespacedName: types.NamespacedName{Namespace: ns, Name: secret},
+			})
+			require.NoError(t, err)
+
+			if tt.wantWarn {
+				assert.Contains(t, logs.String(), `"level":"WARN"`)
+				assert.Contains(t, logs.String(), "ours", "the warning names the Deployment it looked for")
+			} else {
+				assert.NotContains(t, logs.String(), `"level":"WARN"`)
+			}
+		})
+	}
 }

@@ -93,8 +93,8 @@ rules:
     # No patch: written via CreateOrUpdate + Delete only (see deployments).
     verbs: ["get", "list", "watch", "create", "update", "delete"]
   # Secrets: mostly read-only (Cloudflare credentials, TLS certificate refs,
-  # BackendTLSPolicy CA bundles). create is for the generated config-API auth
-  # Secret, both planes: the per-Gateway one (#479, ownerRef GC'd with the
+  # Gateway backend client certificates). create is for the generated
+  # config-API auth Secret, both planes: the per-Gateway one (#479, ownerRef GC'd with the
   # Gateway) and the shared plane's (--proxy-auth-secret-ref, namespaced to
   # the controller, never GC'd since there is no owning object). Either way a
   # data plane without an explicit auth token Secret gets a
@@ -149,9 +149,8 @@ rules:
   - apiGroups: ["cf.k8s.lex.la"]
     resources: ["externalbackends"]
     verbs: ["get", "list", "watch"]
-  # No leases rule, deliberately: deploy/controller/deployment.yaml runs one
-  # replica without --leader-elect, so the controller touches no Lease. If you
-  # enable leader election, grant leases through a Role + RoleBinding in the
-  # namespace --leader-election-namespace points at (see the chart's
-  # role-leases.yaml) — never cluster-wide, which would let a compromised
-  # controller take or delete other components' leader-election leases.
+  # No leases rule, deliberately: leader election only ever touches the lease
+  # in --leader-election-namespace, so role_leases.yaml grants it through a
+  # Role + RoleBinding there (like the chart's role-leases.yaml) — never
+  # cluster-wide, which would let a compromised controller take or delete
+  # other components' leader-election leases.

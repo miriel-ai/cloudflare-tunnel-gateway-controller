@@ -21,6 +21,7 @@ import (
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/api/v1alpha1"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/cfmetrics"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/config"
+	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/render"
 	"github.com/lexfrei/cloudflare-tunnel-gateway-controller/internal/routebinding"
 )
 
@@ -387,6 +388,83 @@ func TestConfigMapper_MapSecretToRequests_GatewayConfigCredentialWrongNamespace(
 	assert.Nil(t, result, "a same-named credential Secret in another namespace must not enqueue")
 }
 
+// TestConfigMapper_MapSecretToRequests_GatewayConfigDataPlaneSecrets pins that
+// every Secret a dedicated data plane resolves from wakes the Gateway and route
+// reconcilers: the connector token carries the tunnel identity, and the push
+// auth token is what the route sync presents to the plane's config API.
+func TestConfigMapper_MapSecretToRequests_GatewayConfigDataPlaneSecrets(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name            string
+		secretName      string
+		secretNamespace string
+		configure       func(*v1alpha1.GatewayConfig)
+		wantEnqueue     bool
+	}{
+		{name: "connector token", secretName: "edge-token", secretNamespace: "tenant-a", wantEnqueue: true},
+		{
+			name: "connector token without a credentials override", secretName: "edge-token", secretNamespace: "tenant-a",
+			configure:   func(cfg *v1alpha1.GatewayConfig) { cfg.Spec.CloudflareCredentialsSecretRef = nil },
+			wantEnqueue: true,
+		},
+		{
+			name: "explicit push auth token", secretName: "edge-auth", secretNamespace: "tenant-a",
+			configure: func(cfg *v1alpha1.GatewayConfig) {
+				cfg.Spec.CloudflareCredentialsSecretRef = nil
+				cfg.Spec.AuthTokenSecretRef = &v1alpha1.LocalSecretReference{Name: "edge-auth"}
+			},
+			wantEnqueue: true,
+		},
+		{
+			name: "generated push auth token", secretName: render.GeneratedAuthSecretName(&gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "edge"},
+			}), secretNamespace: "tenant-a",
+			configure:   func(cfg *v1alpha1.GatewayConfig) { cfg.Spec.CloudflareCredentialsSecretRef = nil },
+			wantEnqueue: true,
+		},
+		{
+			name: "generated name ignored when an explicit auth token is set", secretName: render.GeneratedAuthSecretName(&gatewayv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "edge"},
+			}), secretNamespace: "tenant-a",
+			configure: func(cfg *v1alpha1.GatewayConfig) {
+				cfg.Spec.AuthTokenSecretRef = &v1alpha1.LocalSecretReference{Name: "edge-auth"}
+			},
+		},
+		{name: "same-named connector token in another namespace", secretName: "edge-token", secretNamespace: "other"},
+		{name: "unrelated Secret in the Gateway namespace", secretName: "unrelated", secretNamespace: "tenant-a"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			objs := perGatewayCredentialFixtures(tt.secretName, tt.secretNamespace)
+			if tt.configure != nil {
+				tt.configure(objs[1].(*v1alpha1.GatewayConfig))
+			}
+
+			fakeClient := setupMapperFakeClient(objs...)
+			mapper := &ConfigMapper{
+				Client:         fakeClient,
+				ControllerName: "test-controller",
+				ConfigResolver: config.NewResolver(fakeClient, "default", cfmetrics.NewNoopCollector(), verifiedClaims()),
+			}
+
+			expected := []reconcile.Request{{NamespacedName: client.ObjectKey{Name: "edge", Namespace: "tenant-a"}}}
+			mapFunc := mapper.MapSecretToRequests(func(_ context.Context) []reconcile.Request { return expected })
+
+			result := mapFunc(context.Background(), objs[0])
+
+			if tt.wantEnqueue {
+				assert.Equal(t, expected, result)
+			} else {
+				assert.Nil(t, result)
+			}
+		})
+	}
+}
+
 func TestConfigMapper_MapSecretToRequests_WrongType(t *testing.T) {
 	t.Parallel()
 
@@ -527,6 +605,31 @@ func TestSecretMatchesConfig_WrongNamespace(t *testing.T) {
 	}
 
 	assert.False(t, SecretMatchesConfig(secret, cfg))
+}
+
+// A class with no credentials ref (no-API mode) references no Secret; the
+// Secret watch mappers call SecretMatchesConfig for every class, so it must
+// answer false, not dereference the missing ref.
+func TestSecretMatchesConfig_NoCredentialsRef(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		secret *corev1.Secret
+	}{
+		{name: "any secret", secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "cf-credentials", Namespace: "default"}}},
+		{name: "empty names", secret: &corev1.Secret{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &v1alpha1.GatewayClassConfig{Spec: v1alpha1.GatewayClassConfigSpec{}}
+
+			assert.False(t, SecretMatchesConfig(tt.secret, cfg))
+		})
+	}
 }
 
 func TestConfigMapper_IsConfigForOurClass_NoParametersRef(t *testing.T) {

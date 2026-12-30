@@ -17,9 +17,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
 
+	"github.com/cloudflare/cloudflared/bootstrap"
 	"github.com/cloudflare/cloudflared/client"
 	cfdconfig "github.com/cloudflare/cloudflared/config"
 	"github.com/cloudflare/cloudflared/connection"
+	"github.com/cloudflare/cloudflared/credentials"
 	"github.com/cloudflare/cloudflared/features"
 	"github.com/cloudflare/cloudflared/ingress"
 	"github.com/cloudflare/cloudflared/ingress/origins"
@@ -144,6 +146,10 @@ func ParseTunnelToken(tokenStr string) (*Token, error) {
 		return nil, errMissingSecret
 	}
 
+	// cloudflared lowercases the endpoint when it decodes a token itself and
+	// compares it to the lowercase FedRAMP name.
+	token.Endpoint = strings.ToLower(token.Endpoint)
+
 	return &token, nil
 }
 
@@ -216,6 +222,7 @@ func StartTunnel(ctx context.Context, cfg *Config) error {
 		orchestrator,
 		connectedSignal,
 		graceShutdownC,
+		nil,
 	)
 
 	return errors.Wrap(err, "tunnel daemon")
@@ -250,9 +257,10 @@ func StartTunnel(ctx context.Context, cfg *Config) error {
 // preference between connected.Wait() and ctx.Done() when both are ready in
 // the same instant, so a connect that lands at the exact moment this
 // specific attempt is giving up remains a real, if vanishingly narrow, race
-// -- unreachable in practice because cloudflared's own shutdown sequence
-// (supervisor.Run() unwinding every HA connection's retry budget) takes
-// seconds to minutes, far longer than a goroutine needs to be scheduled.
+// -- unreachable in practice because a failing attempt reaches that point
+// only after the first connection failed with an error cloudflared does not
+// retry at startup, which takes far longer than a goroutine needs to be
+// scheduled.
 func startWaitConnected(
 	ctx context.Context,
 	connected *cfdsignal.Signal,
@@ -516,6 +524,8 @@ func buildProtocolAndClient(
 		ReportedVersion:                     proxyVersion,
 		Retries:                             defaultRetries,
 		MaxEdgeAddrRetries:                  defaultMaxEdgeAddrRetries,
+		BootstrapBackoffRetries:             defaultRetries,
+		TunnelAPIURL:                        tunnelAPIURL(token.Endpoint),
 		RPCTimeout:                          defaultRPCTimeout,
 		WriteStreamTimeout:                  defaultWriteStreamTimeout,
 		QUICConnectionLevelFlowControlLimit: defaultQUICFlowControlConn,
@@ -523,6 +533,16 @@ func buildProtocolAndClient(
 	}
 
 	return protocolSelector, tunnelCfg, nil
+}
+
+// tunnelAPIURL mirrors cloudflared's own flag defaults: the supervisor refuses
+// to start without a bootstrap base URL, whether or not bootstrap is enabled.
+func tunnelAPIURL(endpoint string) string {
+	if strings.EqualFold(endpoint, credentials.FedEndpoint) {
+		return bootstrap.FedBaseURL
+	}
+
+	return bootstrap.GlobalBaseURL
 }
 
 func buildEdgeTLSConfigs() (map[connection.Protocol]*tls.Config, error) {
@@ -542,7 +562,7 @@ func buildEdgeTLSConfigs() (map[connection.Protocol]*tls.Config, error) {
 		cfg := &tls.Config{
 			RootCAs:    rootCAs,
 			ServerName: tlsSettings.ServerName,
-			MinVersion: tls.VersionTLS12,
+			MinVersion: tls.VersionTLS13,
 		}
 
 		if len(tlsSettings.NextProtos) > 0 {

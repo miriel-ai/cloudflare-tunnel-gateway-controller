@@ -33,6 +33,9 @@ import (
 // It routes requests, applies filters, and proxies to backends.
 type Handler struct {
 	router *Router
+	// bodyBufferBudget overrides bodyBufferBudget for the retry buffer;
+	// zero keeps the default.
+	bodyBufferBudget time.Duration
 	// transports caches one http.RoundTripper per backend, keyed by
 	// host|protocol|tlsFingerprint|headerTimeout (see transportKey). Every
 	// dimension in the key is load-bearing for cache correctness:
@@ -848,6 +851,7 @@ func (h *Handler) proxyToBackend(writer http.ResponseWriter, req *http.Request, 
 			requestTimeout: ruleRequestTimeout(result.Rule),
 			metrics:        h.metrics,
 			hostname:       result.MatchedHostname,
+			bufferBudget:   h.bodyBufferBudget,
 		}
 	}
 
@@ -1078,7 +1082,13 @@ func (h *Handler) getTransport(host string, protocol BackendProtocol, backendTLS
 		}
 	}
 
-	transport := newTransport(protocol, backendTLS, headerTimeout)
+	var transport http.RoundTripper
+	if protocol == backendProtocolExternalAuth {
+		transport = newExternalAuthTransport(host, backendTLS)
+	} else {
+		transport = newTransport(protocol, backendTLS, headerTimeout)
+	}
+
 	actual, _ := h.transports.LoadOrStore(key, transport)
 
 	if rt, ok := actual.(http.RoundTripper); ok {

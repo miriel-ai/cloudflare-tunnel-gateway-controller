@@ -39,10 +39,10 @@ tests:
           path: spec.tunnelID
           value: "550e8400-e29b-41d4-a716-446655440000"
 
-  # The credentials ref is optional: an empty name renders a GatewayClassConfig
-  # with NO cloudflareCredentialsSecretRef (no-API mode — the controller makes
-  # no Cloudflare API calls and leaves the tunnel ingress document unmanaged).
-  # Both halves are pinned: present when named, absent when not.
+  # The credentials ref is optional only behind the explicit noAPIMode flag: a
+  # missing name must keep failing the render (a typo or a reset values file
+  # must not silently switch the controller to no-API mode). Pinned: present
+  # when named, absent with the flag, and a failure for each way to get it wrong.
   - it: should include cloudflareCredentialsSecretRef when a Secret is named
     set:
       gatewayClassConfig:
@@ -59,10 +59,37 @@ tests:
           path: spec.cloudflareCredentialsSecretRef.name
           value: "cf-credentials"
 
-  - it: should omit cloudflareCredentialsSecretRef when no Secret is named (no-API mode)
+  - it: should render all-digit credentials name, namespace and key as strings
     set:
       gatewayClassConfig:
         create: true
+        tunnelID: "550e8400-e29b-41d4-a716-446655440000"
+        cloudflareCredentialsSecretRef:
+          name: "123"
+          namespace: "456"
+          key: "789"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - template: gatewayclassconfig.yaml
+        equal:
+          path: spec.cloudflareCredentialsSecretRef.name
+          value: "123"
+      - template: gatewayclassconfig.yaml
+        equal:
+          path: spec.cloudflareCredentialsSecretRef.namespace
+          value: "456"
+      - template: gatewayclassconfig.yaml
+        equal:
+          path: spec.cloudflareCredentialsSecretRef.key
+          value: "789"
+
+  - it: should omit cloudflareCredentialsSecretRef with noAPIMode
+    set:
+      gatewayClassConfig:
+        create: true
+        noAPIMode: true
         tunnelID: "550e8400-e29b-41d4-a716-446655440000"
       proxy:
         tunnelTokenSecretRef:
@@ -74,6 +101,82 @@ tests:
       - template: gatewayclassconfig.yaml
         notExists:
           path: spec.cloudflareCredentialsSecretRef
+
+  - it: should fail when no Secret is named and noAPIMode is off
+    set:
+      gatewayClassConfig:
+        create: true
+        tunnelID: "550e8400-e29b-41d4-a716-446655440000"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - template: gatewayclassconfig.yaml
+        failedTemplate:
+          errorPattern: cloudflareCredentialsSecretRef.name is required
+
+  - it: should fail when noAPIMode is on and a credentials ref is set
+    set:
+      gatewayClassConfig:
+        create: true
+        noAPIMode: true
+        tunnelID: "550e8400-e29b-41d4-a716-446655440000"
+        cloudflareCredentialsSecretRef:
+          name: "cf-credentials"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - template: gatewayclassconfig.yaml
+        failedTemplate:
+          errorPattern: noAPIMode is true
+
+  - it: should fail when noAPIMode is on and accountId is set
+    set:
+      gatewayClassConfig:
+        create: true
+        noAPIMode: true
+        accountId: "0123456789abcdef0123456789abcdef"
+        tunnelID: "550e8400-e29b-41d4-a716-446655440000"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - template: gatewayclassconfig.yaml
+        failedTemplate:
+          errorPattern: noAPIMode is true, so gatewayClassConfig.accountId must be empty
+
+  - it: should fail when noAPIMode is on and only a namespace is set
+    set:
+      gatewayClassConfig:
+        create: true
+        noAPIMode: true
+        tunnelID: "550e8400-e29b-41d4-a716-446655440000"
+        cloudflareCredentialsSecretRef:
+          namespace: "other"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - template: gatewayclassconfig.yaml
+        failedTemplate:
+          errorPattern: noAPIMode is true
+
+  - it: should fail when noAPIMode is on and only a key is set
+    set:
+      gatewayClassConfig:
+        create: true
+        noAPIMode: true
+        tunnelID: "550e8400-e29b-41d4-a716-446655440000"
+        cloudflareCredentialsSecretRef:
+          key: "token"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - template: gatewayclassconfig.yaml
+        failedTemplate:
+          errorPattern: noAPIMode is true
 
   # allowSharedTunnels is a security default: a dedicated data plane claiming a
   # tunnel it does not own is refused unless the operator opts in. Both halves
@@ -129,6 +232,57 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: allowSharedTunnels
+
+  # Off by default so an upgrade with unchanged values changes no running
+  # per-Gateway plane.
+  - it: should NOT set restrictPerGatewayEgress by default
+    set:
+      gatewayClassConfig:
+        create: true
+        tunnelID: "550e8400-e29b-41d4-a716-446655440000"
+        cloudflareCredentialsSecretRef:
+          name: "cf-credentials"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - template: gatewayclassconfig.yaml
+        notExists:
+          path: spec.restrictPerGatewayEgress
+
+  - it: should set restrictPerGatewayEgress when the operator opts in
+    set:
+      gatewayClassConfig:
+        create: true
+        tunnelID: "550e8400-e29b-41d4-a716-446655440000"
+        restrictPerGatewayEgress: true
+        cloudflareCredentialsSecretRef:
+          name: "cf-credentials"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - template: gatewayclassconfig.yaml
+        equal:
+          path: spec.restrictPerGatewayEgress
+          value: true
+
+  # The string "false" is truthy in the template, so it would turn the
+  # restriction on; the schema refuses it, as for allowSharedTunnels.
+  - it: should reject a string restrictPerGatewayEgress
+    set:
+      gatewayClassConfig:
+        create: true
+        tunnelID: "550e8400-e29b-41d4-a716-446655440000"
+        restrictPerGatewayEgress: "false"
+        cloudflareCredentialsSecretRef:
+          name: "cf-credentials"
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - failedTemplate:
+          errorPattern: restrictPerGatewayEgress
 
   # The controller refuses an unknown --log-level at start; the schema stops
   # the release first, so a typo never renders a crash-looping controller.
@@ -465,6 +619,907 @@ tests:
     asserts:
       - notFailedTemplate: {}
 
+  # Both selectors become a controller flag in kubectl label-selector syntax.
+  # A label key or value that is not a valid one either stops the controller
+  # at start (a space) or is read as something else without an error: the
+  # parser splits "team=a,b" into "team=a" and "the label b exists".
+  - it: should reject a monitoringNamespaceSelector label value with a space
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              team: "a b"
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector expression value with a space
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: In
+                values: ["ok", "a b"]
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector label value with a comma
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              team: "a,b"
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector expression value with a comma
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: In
+                values: ["ok", "a,b"]
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector label value starting with a dash
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              team: "-a"
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector expression value starting with a dash
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: In
+                values: ["ok", "-a"]
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector label value ending with a dot
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              team: "a."
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector expression value ending with a dot
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: In
+                values: ["ok", "a."]
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector label value of 64 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              team: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector expression value of 64 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: In
+                values: ["ok", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector label key with a space
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              "a b": x
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector expression key with a space
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: "a b"
+                operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector label key with a comma
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              "a,b": x
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector expression key with a comma
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: "a,b"
+                operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector label key with an uppercase prefix
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              "Example.com/team": x
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector expression key with an uppercase prefix
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: "Example.com/team"
+                operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should accept monitoringNamespaceSelector keys and values at the edges of what a label allows
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              empty: ""
+              one: "a"
+              mixed: "A-b_c.9"
+              longest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              example.com/team: x
+              kubernetes.io/metadata.name: monitoring
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": x
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": x
+            matchExpressions:
+              - key: example.com/Tier_1.a
+                operator: NotIn
+                values: ["x-1", "Y.2"]
+              - key: team
+                operator: Exists
+              - key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                operator: In
+                values: ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+              - key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                operator: Exists
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector label value with a space
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            team: "a b"
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector expression value with a space
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: In
+              values: ["ok", "a b"]
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector label value with a comma
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            team: "a,b"
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector expression value with a comma
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: In
+              values: ["ok", "a,b"]
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector label value starting with a dash
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            team: "-a"
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector expression value starting with a dash
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: In
+              values: ["ok", "-a"]
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector label value ending with a dot
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            team: "a."
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector expression value ending with a dot
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: In
+              values: ["ok", "a."]
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector label value of 64 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            team: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector expression value of 64 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: In
+              values: ["ok", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector label key with a space
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            "a b": x
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector expression key with a space
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: "a b"
+              operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector label key with a comma
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            "a,b": x
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector expression key with a comma
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: "a,b"
+              operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector label key with an uppercase prefix
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            "Example.com/team": x
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector expression key with an uppercase prefix
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: "Example.com/team"
+              operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should accept hostnameOwnershipPolicy namespaceSelector keys and values at the edges of what a label allows
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            empty: ""
+            one: "a"
+            mixed: "A-b_c.9"
+            longest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            example.com/team: x
+            kubernetes.io/metadata.name: monitoring
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": x
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": x
+          matchExpressions:
+            - key: example.com/Tier_1.a
+              operator: NotIn
+              values: ["x-1", "Y.2"]
+            - key: team
+              operator: Exists
+            - key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              operator: In
+              values: ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+            - key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              operator: Exists
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: should reject a monitoringNamespaceSelector label key with a name of 64 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": x
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector expression key with a name of 64 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a monitoringNamespaceSelector label key with a prefix of 254 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchLabels:
+              "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x": x
+    asserts:
+      - failedTemplate:
+          errorPattern: "invalid propertyName"
+
+  - it: should reject a monitoringNamespaceSelector expression key with a prefix of 254 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x"
+                operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: monitoringNamespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector label key with a name of 64 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": x
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector expression key with a name of 64 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector label key with a prefix of 254 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchLabels:
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x": x
+    asserts:
+      - failedTemplate:
+          errorPattern: "invalid propertyName"
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector expression key with a prefix of 254 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x"
+              operator: Exists
+    asserts:
+      - failedTemplate:
+          errorPattern: namespaceSelector
+
+  # "key in ()" parses as "the label equals the empty string", so an
+  # In or NotIn expression without values would render a flag that means
+  # something else, and the helper drops the values of Exists and
+  # DoesNotExist.
+  - it: should reject a monitoringNamespaceSelector In expression with an empty values list
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: In
+                values: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "monitoringNamespaceSelector/matchExpressions/0/values': minItems: got 0, want 1"
+
+  - it: should reject a monitoringNamespaceSelector In expression without values
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: In
+    asserts:
+      - failedTemplate:
+          errorPattern: "monitoringNamespaceSelector/matchExpressions/0': missing property 'values'"
+
+  - it: should reject a monitoringNamespaceSelector NotIn expression with an empty values list
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: NotIn
+                values: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "monitoringNamespaceSelector/matchExpressions/0/values': minItems: got 0, want 1"
+
+  - it: should reject a monitoringNamespaceSelector NotIn expression without values
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: NotIn
+    asserts:
+      - failedTemplate:
+          errorPattern: "monitoringNamespaceSelector/matchExpressions/0': missing property 'values'"
+
+  - it: should reject a monitoringNamespaceSelector Exists expression with values
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: Exists
+                values: ["a"]
+    asserts:
+      - failedTemplate:
+          errorPattern: "monitoringNamespaceSelector/matchExpressions/0/values': maxItems: got 1, want 0"
+
+  - it: should reject a monitoringNamespaceSelector DoesNotExist expression with values
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: DoesNotExist
+                values: ["a"]
+    asserts:
+      - failedTemplate:
+          errorPattern: "monitoringNamespaceSelector/matchExpressions/0/values': maxItems: got 1, want 0"
+
+  - it: should accept every monitoringNamespaceSelector operator with the values it takes
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+        networkPolicy:
+          monitoringNamespaceSelector:
+            matchExpressions:
+              - key: team
+                operator: In
+                values: ["a"]
+              - key: team
+                operator: NotIn
+                values: ["a"]
+              - key: team
+                operator: Exists
+              - key: team
+                operator: Exists
+                values: []
+              - key: team
+                operator: DoesNotExist
+              - key: team
+                operator: DoesNotExist
+                values: []
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector In expression with an empty values list
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: In
+              values: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "hostnameOwnershipPolicy/namespaceSelector/matchExpressions/0/values': minItems: got 0, want 1"
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector In expression without values
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: In
+    asserts:
+      - failedTemplate:
+          errorPattern: "hostnameOwnershipPolicy/namespaceSelector/matchExpressions/0': missing property 'values'"
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector NotIn expression with an empty values list
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: NotIn
+              values: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "hostnameOwnershipPolicy/namespaceSelector/matchExpressions/0/values': minItems: got 0, want 1"
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector NotIn expression without values
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: NotIn
+    asserts:
+      - failedTemplate:
+          errorPattern: "hostnameOwnershipPolicy/namespaceSelector/matchExpressions/0': missing property 'values'"
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector Exists expression with values
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: Exists
+              values: ["a"]
+    asserts:
+      - failedTemplate:
+          errorPattern: "hostnameOwnershipPolicy/namespaceSelector/matchExpressions/0/values': maxItems: got 1, want 0"
+
+  - it: should reject a hostnameOwnershipPolicy namespaceSelector DoesNotExist expression with values
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: DoesNotExist
+              values: ["a"]
+    asserts:
+      - failedTemplate:
+          errorPattern: "hostnameOwnershipPolicy/namespaceSelector/matchExpressions/0/values': maxItems: got 1, want 0"
+
+  - it: should accept every hostnameOwnershipPolicy namespaceSelector operator with the values it takes
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        namespaceSelector:
+          matchExpressions:
+            - key: team
+              operator: In
+              values: ["a"]
+            - key: team
+              operator: NotIn
+              values: ["a"]
+            - key: team
+              operator: Exists
+            - key: team
+              operator: Exists
+              values: []
+            - key: team
+              operator: DoesNotExist
+            - key: team
+              operator: DoesNotExist
+              values: []
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: should accept a hostnameOwnershipPolicy labelKey with a name of 63 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        labelKey: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: should accept a hostnameOwnershipPolicy labelKey with a prefix of 253 characters and a name of 63
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        labelKey: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: should reject a hostnameOwnershipPolicy labelKey with a name of 64 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        labelKey: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    asserts:
+      - failedTemplate:
+          errorPattern: "hostnameOwnershipPolicy/labelKey"
+
+  - it: should reject a hostnameOwnershipPolicy labelKey with a prefixed name of 64 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        labelKey: "example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    asserts:
+      - failedTemplate:
+          errorPattern: "hostnameOwnershipPolicy/labelKey"
+
+  - it: should reject a hostnameOwnershipPolicy labelKey with a prefix of 254 characters
+    set:
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      hostnameOwnershipPolicy:
+        labelKey: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/x"
+    asserts:
+      - failedTemplate:
+          errorPattern: "hostnameOwnershipPolicy/labelKey"
+
   - it: should reject negative samplingRate
     set:
       proxy:
@@ -741,14 +1796,13 @@ tests:
     asserts:
       - template: deployment-proxy.yaml
         contains:
-          path: spec.template.spec.volumes
+          path: spec.template.spec.containers[0].env
           content:
-            name: auth-token
-            secret:
-              secretName: proxy-auth
-              items:
-                - key: token
-                  path: auth-token
+            name: PROXY_AUTH_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: proxy-auth
+                key: token
 
   - it: should reject non-string authTokenSecretRef.name
     set:
@@ -1081,3 +2135,74 @@ tests:
         matchRegex:
           path: spec.template.spec.containers[0].image
           pattern: "@sha512:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa$"
+
+  # Each item becomes the namespace of a Role, so it must be a DNS label.
+  - it: should reject an empty extraSecretNamespaces item
+    set:
+      perGatewayDataPlanes:
+        enabled: false
+        extraSecretNamespaces:
+          - ""
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - failedTemplate:
+          errorPattern: extraSecretNamespaces
+
+  - it: should reject an extraSecretNamespaces item that is not a DNS label
+    set:
+      perGatewayDataPlanes:
+        enabled: false
+        extraSecretNamespaces:
+          - Not_A_Label
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - failedTemplate:
+          errorPattern: extraSecretNamespaces
+
+  - it: should accept a valid extraSecretNamespaces item
+    set:
+      perGatewayDataPlanes:
+        enabled: false
+        extraSecretNamespaces:
+          - tenant-a
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+    asserts:
+      - template: deployment.yaml
+        isKind:
+          of: Deployment
+
+  # The top-level perGatewayDataPlanes block gates RBAC, so a mistyped key
+  # (the realistic one: the class default's name, which lives under
+  # gatewayClassConfig) must fail instead of silently doing nothing.
+  - it: should reject an unknown top-level perGatewayDataPlanes key
+    set:
+      gatewayClassConfig:
+        create: false
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      perGatewayDataPlanes:
+        defaultGatewayConfigName: tenant-plane
+    asserts:
+      - failedTemplate:
+          errorPattern: "additional properties 'defaultGatewayConfigName' not allowed"
+
+  - it: should accept the documented top-level perGatewayDataPlanes keys
+    set:
+      gatewayClassConfig:
+        create: false
+      proxy:
+        tunnelTokenSecretRef:
+          name: tunnel-token
+      perGatewayDataPlanes:
+        enabled: false
+        extraSecretNamespaces:
+          - team-a
+    asserts:
+      - notFailedTemplate: {}

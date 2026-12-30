@@ -222,6 +222,10 @@ const (
 	FilterRequestMirror          RouteFilterType = "RequestMirror"
 	FilterCORS                   RouteFilterType = "CORS"
 	FilterExternalAuth           RouteFilterType = "ExternalAuth"
+	// FilterExternalAuthForwardBody is ExternalAuth with a forwarded body. It
+	// has its own type so a proxy that cannot forward the body fails the rule
+	// closed instead of authorizing without it.
+	FilterExternalAuthForwardBody RouteFilterType = "ExternalAuthForwardBody"
 )
 
 // RouteFilter defines a transformation to apply to matching requests.
@@ -246,10 +250,16 @@ type ExternalAuthConfig struct {
 	Path string `json:"path,omitempty"`
 	// AllowedRequestHeaders are sent to the service besides Authorization.
 	AllowedRequestHeaders []string `json:"allowedRequestHeaders,omitempty"`
-	// AllowedResponseHeaders are copied from an allowing answer onto the
-	// request; empty copies every header the proxy does not own.
+	// AllowedResponseHeaders are removed from the request and copied from an
+	// allowing answer onto it, except headers the proxy owns; empty removes
+	// and copies none.
 	AllowedResponseHeaders []string          `json:"allowedResponseHeaders,omitempty"`
 	TLS                    *BackendTLSConfig `json:"tls,omitempty"`
+	// ForwardBodyMaxSize is the most bytes of the request body sent to the
+	// service; a larger body is answered 413. Only FilterExternalAuthForwardBody
+	// sets it. The filter buffers up to this many bytes per request, at most
+	// 64 KiB, and the retry buffer may copy them once more.
+	ForwardBodyMaxSize int64 `json:"forwardBodyMaxSize,omitempty"`
 }
 
 // HeaderModifier describes modifications to HTTP headers.
@@ -354,6 +364,8 @@ func isKnownBackendProtocol(p BackendProtocol) bool {
 	switch p {
 	case BackendProtocolHTTP, BackendProtocolH2C:
 		return true
+	case backendProtocolExternalAuth:
+		return false
 	default:
 		return false
 	}
@@ -740,7 +752,7 @@ func (f *RouteFilter) validate() error {
 		return validateMirrorFilter(f.RequestMirror)
 	case FilterCORS:
 		return validateCORSFilter(f.CORS)
-	case FilterExternalAuth:
+	case FilterExternalAuth, FilterExternalAuthForwardBody:
 		// Checked when the filter is built instead, like an unknown type:
 		// the values are tenant-authored, and refusing the document over one
 		// of them would hold every rule on this data plane at the previous

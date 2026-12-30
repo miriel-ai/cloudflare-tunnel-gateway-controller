@@ -47,7 +47,7 @@ spec:
 
 ### `spec.accountId` (optional)
 
-The Cloudflare account ID. Must be a 32-character lowercase hexadecimal string (the format Cloudflare uses for account IDs); a value that does not match this pattern is rejected at admission time by a CRD-level CEL rule. If not specified, it is read from the `account-id` key in the credentials Secret; if that key is also absent, it is auto-detected from the Cloudflare API when the token has access to a single account. Tokens with access to multiple accounts must set this field (or the `account-id` Secret key) explicitly.
+The Cloudflare account ID. Must be a 32-character lowercase hexadecimal string (the format Cloudflare uses for account IDs); a value that does not match this pattern is rejected at admission time by a CRD-level CEL rule. If not specified, it is read from the `account-id` key in the credentials Secret; if that key is also absent, it is auto-detected from the Cloudflare API when the token has access to a single account. Tokens with access to multiple accounts must set this field (or the `account-id` Secret key) explicitly. Without `cloudflareCredentialsSecretRef` ([no-API mode](#no-api-mode)) the value is ignored.
 
 ```yaml
 spec:
@@ -82,6 +82,21 @@ spec:
   maxDataPlanesPerNamespace: 5
 ```
 
+### `spec.restrictPerGatewayEgress` (optional)
+
+Restricts the egress of every dedicated data plane of the class to what the shared plane allows under the chart's `proxy.networkPolicy.egressRestricted`: DNS on port 53, the Cloudflare ranges on TCP 443 and TCP and UDP 7844, and TCP to pods in any namespace. Defaults to `false`, which keeps the ingress-only NetworkPolicy and leaves egress open. `proxy.networkPolicy.egressRestricted` covers the shared plane only. While the shared proxy's egress is restricted, the controller emits one Warning Event with reason `PerGatewayEgressUnrestricted` on the GatewayClass, and logs one line at `warn`, for each class that has a dedicated plane and leaves this field off. The signal is advisory: it changes nothing, it is repeated once after every controller restart and when the field is turned on and then off again, and it is the expected result for a class whose planes are left open on purpose.
+
+The Cloudflare ranges are the chart's `networkPolicy.cloudflareIpRanges`, passed to the controller as `--cloudflare-ip-ranges`. Out-of-cluster backends and authorization services outside those ranges stop being reachable from these planes; see [Proxy Egress Requirements](../reference/security.md#proxy-egress-requirements). Turning the field on while the controller cannot render the policy, because it runs with `--render-network-policy=false`, without Cloudflare ranges, or with a range that is not a CIDR, restricts nothing: the class's dedicated-plane Gateways are refused (`Accepted=False`, reason `InvalidParameters`) with a message naming which of these applies, no new plane is rendered, and a plane already running keeps the NetworkPolicy it had, so one rendered before the field was set stays unrestricted. Check the Gateways' `Accepted` condition after turning the field on.
+
+The field lives on the cluster-scoped GatewayClassConfig so a tenant cannot switch it off. NetworkPolicies are additive, though: a tenant allowed to create NetworkPolicies in its namespace can open egress for its own plane with a policy of its own.
+
+```yaml
+spec:
+  restrictPerGatewayEgress: true
+```
+
+An installation that runs with dedicated data planes disabled (the chart's `perGatewayDataPlanes.enabled=false`) has no plane for the field to restrict. The chart refuses to render a GatewayClassConfig with the field set in that case; on a GatewayClassConfig created outside the chart the field then does nothing.
+
 ### `spec.perGatewayDataPlanes` (optional)
 
 Makes a dedicated data plane the default for every Gateway of the class. `defaultGatewayConfigName` names a `GatewayConfig`; a Gateway without its own `spec.infrastructure.parametersRef` is configured as if it referenced the GatewayConfig of that name in its own namespace. Omitted, such Gateways keep the shared data plane.
@@ -93,6 +108,8 @@ spec:
   perGatewayDataPlanes:
     defaultGatewayConfigName: edge-config
 ```
+
+An installation that runs with dedicated data planes disabled (the chart's `perGatewayDataPlanes.enabled=false`) cannot serve such a class. The chart refuses to render a GatewayClassConfig with `defaultGatewayConfigName` set in that case; on a GatewayClassConfig created outside the chart every Gateway of the class is refused with `Accepted=False`, reason `PerGatewayDataPlanesDisabled`, whether or not its namespace holds the GatewayConfig.
 
 ### `spec.cloudflareCredentialsSecretRef` (optional)
 
@@ -121,7 +138,7 @@ stringData:
 
 ## No-API mode
 
-Leave `spec.cloudflareCredentialsSecretRef` unset and the controller makes **no Cloudflare API calls for the shared data plane**. With no `GatewayConfig` credential override anywhere (the common case — see the last bullet), that is no API calls at all: the cluster holds only the tunnel's connector token (`proxy.tunnelTokenSecretRef`), which can run that one tunnel and nothing else, and no account-wide credential ever reaches it.
+Leave `spec.cloudflareCredentialsSecretRef` unset (with the Helm chart, set `gatewayClassConfig.noAPIMode: true` and leave `gatewayClassConfig.cloudflareCredentialsSecretRef` empty; an empty `name` without the flag fails the render) and the controller makes **no Cloudflare API calls for the shared data plane**. With no `GatewayConfig` credential override anywhere (the common case — see the last bullet), that is no API calls at all: the cluster holds only the tunnel's connector token (`proxy.tunnelTokenSecretRef`), which can run that one tunnel and nothing else, and no account-wide credential ever reaches it.
 
 ```yaml
 apiVersion: cf.k8s.lex.la/v1alpha1
@@ -133,12 +150,25 @@ spec:
   # no cloudflareCredentialsSecretRef: no-API mode
 ```
 
+!!! warning "Apply the CRD before dropping the reference on an existing install"
+
+    Helm never updates the `crds/` directory on upgrade, and the installed `GatewayClassConfig` CRD still marks `cloudflareCredentialsSecretRef` as required, so removing the reference fails validation until the new CRD is applied. Apply it first, with `vX.Y.Z` replaced by the chart version you upgrade to, prefixed with `v` (the same command as in [CRD upgrades](../upgrading/index.md#crd-upgrades)):
+
+    ```bash
+    VERSION=vX.Y.Z
+    kubectl apply \
+      --filename "https://raw.githubusercontent.com/lexfrei/cloudflare-tunnel-gateway-controller/${VERSION}/charts/cloudflare-tunnel-gateway-controller/crds/cf.k8s.lex.la_gatewayclassconfigs.yaml" \
+      --filename "https://raw.githubusercontent.com/lexfrei/cloudflare-tunnel-gateway-controller/${VERSION}/charts/cloudflare-tunnel-gateway-controller/crds/cf.k8s.lex.la_gatewayconfigs.yaml" \
+      --filename "https://raw.githubusercontent.com/lexfrei/cloudflare-tunnel-gateway-controller/${VERSION}/charts/cloudflare-tunnel-gateway-controller/crds/cf.k8s.lex.la_externalbackends.yaml"
+    ```
+
 What this changes, and what it does not:
 
 - **Routing is unaffected.** The [in-process L7 proxy](../guides/l7-proxy.md) serves every request from the pushed HTTPRoute/GRPCRoute configuration; the tunnel ingress document the API would be used for only feeds the Cloudflare dashboard. Gateways go `Accepted`/`Programmed`, publish their `<tunnelID>.cfargotunnel.com` address, and routes are matched and filtered exactly as with credentials.
-- **The tunnel ingress document is not managed.** Whatever the dashboard shows is whoever owns the tunnel's business — typically the central system that created the tunnel. The Gateway's `Programmed` condition message says so (`the tunnel ingress document is not managed`).
-- **The account ID is never needed.** `spec.accountId` may stay unset; nothing is auto-detected because nothing is called.
-- **Per-Gateway dedicated data planes are refused** (`Accepted=False`, reason `InvalidParameters`) unless their `GatewayConfig` carries its own `cloudflareCredentialsSecretRef`: a dedicated plane's tunnel claim is [verified against Cloudflare](../guides/per-gateway-isolation.md) before its document is written, and with no credential there is nothing to verify with. The shared data plane is unaffected. Note that a plane which does carry an override is **not** covered by the no-API guarantee: its credential sits in its namespace, its tunnel claim is checked against Cloudflare, and its tunnel's ingress document is written as in API mode.
+- **The tunnel ingress document is not managed.** Whatever the dashboard shows is whoever owns the tunnel's business — typically the central system that created the tunnel. A Gateway on the shared plane says so in its `Programmed` condition message (`the tunnel ingress document is not managed`); a dedicated Gateway that shares the class tunnel through a `GatewayConfig` credential override does not, although nothing writes the document there either.
+- **The account ID is never needed.** `spec.accountId` may stay unset; nothing is auto-detected because nothing is called, and a value set anyway is ignored.
+- **Per-Gateway dedicated data planes are refused** (`Accepted=False`, reason `InvalidParameters`) unless their `GatewayConfig` carries its own `cloudflareCredentialsSecretRef`: a dedicated plane's tunnel claim is [verified against Cloudflare](../guides/per-gateway-isolation.md) before its document is written, and with no credential there is nothing to verify with. The shared data plane is unaffected. Note that a plane which does carry an override is **not** covered by the no-API guarantee: its credential sits in its namespace and its tunnel claim is checked against Cloudflare. On its own tunnel the override also writes that tunnel's ingress document. On the class tunnel (`allowSharedTunnels: true`) it is used for the claim check only: the shared plane's group comes first, takes the class configuration, which has no credential, and nothing is written.
+- **Switching an existing class to no-API mode freezes its dedicated planes.** A class whose dedicated Gateways inherit the class credential sends them to `InvalidParameters` when the reference goes, and their planes keep running on the last configuration pushed, with no further route updates, until each `GatewayConfig` gets its own `cloudflareCredentialsSecretRef` or the Gateway moves to the shared plane.
 
 Use this when a central authority owns the tunnel, its configuration and DNS, and the cluster should hold no credential that can read or write other tunnels in the account — which also means supplying no `GatewayConfig` credential overrides. The owner should leave a catch-all rule (for example `http_status:404`) in the tunnel's remote configuration — Cloudflare requires one — and need never update it as routes change.
 
@@ -257,7 +287,7 @@ flowchart LR
 1. GatewayClass references GatewayClassConfig via `parametersRef`
 2. Controller reads GatewayClassConfig
 3. Controller fetches the referenced credentials Secret (skipped in [no-API mode](#no-api-mode))
-4. Controller resolves the account ID: `spec.accountId` first, then the `account-id` key in the credentials Secret, then auto-detection via the Cloudflare API
+4. Controller resolves the account ID: `spec.accountId` first, then the `account-id` key in the credentials Secret, then auto-detection via the Cloudflare API (skipped in [no-API mode](#no-api-mode))
 5. Resolved configuration is used by controllers
 
 ## Troubleshooting

@@ -1,0 +1,96 @@
+suite: test controller rollout strategy
+# The controller Deployment never surges a second pod: the old pod is scaled
+# away before the new one is added. Without leader election nothing else
+# keeps two controllers apart, and the first upgrade that turns it on starts
+# a pod that takes the free lease while the old one, started without it,
+# still runs. The strategy stays RollingUpdate because server-side apply
+# cannot switch a live Deployment to Recreate. The proxy is a data plane and
+# keeps the Kubernetes default.
+templates:
+  - deployment.yaml
+  - deployment-proxy.yaml
+  - NOTES.txt
+set:
+  proxy:
+    tunnelTokenSecretRef:
+      name: tunnel-token
+tests:
+  - it: should never surge a second controller with the defaults
+    asserts:
+      - template: deployment.yaml
+        equal:
+          path: spec.strategy
+          value:
+            type: RollingUpdate
+            rollingUpdate:
+              maxSurge: 0
+              maxUnavailable: 1
+
+  - it: should never surge a second controller when leader election is off
+    set:
+      leaderElection:
+        enabled: false
+    asserts:
+      - template: deployment.yaml
+        equal:
+          path: spec.strategy
+          value:
+            type: RollingUpdate
+            rollingUpdate:
+              maxSurge: 0
+              maxUnavailable: 1
+
+  - it: should replace one controller at a time with several replicas
+    set:
+      replicaCount: 3
+    asserts:
+      - template: deployment.yaml
+        equal:
+          path: spec.strategy
+          value:
+            type: RollingUpdate
+            rollingUpdate:
+              maxSurge: 0
+              maxUnavailable: 1
+
+  - it: should leave the proxy strategy unset with the defaults
+    asserts:
+      - template: deployment-proxy.yaml
+        notExists:
+          path: spec.strategy
+
+  - it: should leave the proxy strategy unset when leader election is off
+    set:
+      leaderElection:
+        enabled: false
+    asserts:
+      - template: deployment-proxy.yaml
+        notExists:
+          path: spec.strategy
+
+  - it: should warn about several replicas without leader election
+    set:
+      replicaCount: 2
+      leaderElection:
+        enabled: false
+    asserts:
+      - template: NOTES.txt
+        matchRegexRaw:
+          pattern: "replicaCount=2 with leader election off"
+
+  - it: should not warn about several replicas with the defaults
+    set:
+      replicaCount: 2
+    asserts:
+      - template: NOTES.txt
+        notMatchRegexRaw:
+          pattern: "with leader election off"
+
+  - it: should not warn about one replica without leader election
+    set:
+      leaderElection:
+        enabled: false
+    asserts:
+      - template: NOTES.txt
+        notMatchRegexRaw:
+          pattern: "with leader election off"

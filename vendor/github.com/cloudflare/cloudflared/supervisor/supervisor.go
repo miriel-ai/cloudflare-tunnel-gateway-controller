@@ -2,13 +2,17 @@ package supervisor
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
-	"strings"
+	"fmt"
+	"maps"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/quic-go/quic-go"
 
+	"github.com/cloudflare/cloudflared/bootstrap"
+	"github.com/cloudflare/cloudflared/client"
 	"github.com/cloudflare/cloudflared/connection"
 	"github.com/cloudflare/cloudflared/edgediscovery"
 	"github.com/cloudflare/cloudflared/orchestration"
@@ -25,6 +29,10 @@ const (
 	registrationInterval = time.Second
 )
 
+// regionalizedProtocols lists the protocols whose SNIs are refreshed after
+// an account region change. Startup bootstrap fetches both QUIC and HTTP/2 SNIs.
+var regionalizedProtocols = []connection.Protocol{connection.QUIC}
+
 // Supervisor manages non-declarative tunnels. Establishes TCP connections with the edge, and
 // reconnects them if they disconnect.
 type Supervisor struct {
@@ -32,6 +40,7 @@ type Supervisor struct {
 	orchestrator            *orchestration.Orchestrator
 	edgeIPs                 *edgediscovery.Edge
 	edgeTunnelServer        TunnelServer
+	bootstrapClient         bootstrapFetcher
 	tunnelErrors            chan tunnelError
 	tunnelsConnecting       map[int]chan struct{}
 	tunnelsProtocolFallback map[int]*protocolFallback
@@ -45,6 +54,23 @@ type Supervisor struct {
 	gracefulShutdownC <-chan struct{}
 }
 
+// bootstrapFetcher provides the Worker data needed at startup and after region changes.
+type bootstrapFetcher interface {
+	FetchMetadata(context.Context, connection.Credentials, *client.Config, ...connection.Protocol) (*bootstrap.Response, error)
+	FetchRootCAs(context.Context) ([]*x509.Certificate, error)
+}
+
+// StartupBootstrapResult contains a snapshot of the effective edge TLS configs
+// and the optional probe SNI. The configs must be treated as read-only.
+type StartupBootstrapResult struct {
+	ProbeServerName string
+	EdgeTLSConfigs  map[connection.Protocol]*tls.Config
+}
+
+// StartPrechecksFunc launches startup connectivity pre-checks after successful
+// bootstrap and before the first edge connection. It must not block.
+type StartPrechecksFunc func(StartupBootstrapResult)
+
 var errEarlyShutdown = errors.New("shutdown started")
 
 type tunnelError struct {
@@ -52,6 +78,7 @@ type tunnelError struct {
 	err   error
 }
 
+// NewSupervisor creates a supervisor for the configured tunnel and edge addresses.
 func NewSupervisor(config *TunnelConfig, orchestrator *orchestration.Orchestrator, gracefulShutdownC <-chan struct{}) (*Supervisor, error) {
 	isStaticEdge := len(config.EdgeAddrs) > 0
 
@@ -75,6 +102,11 @@ func NewSupervisor(config *TunnelConfig, orchestrator *orchestration.Orchestrato
 
 	tracker := tunnelstate.NewConnTracker(config.Log)
 	log := NewConnAwareLogger(config.Log, tracker, config.Observer)
+
+	bootstrapClient, err := bootstrap.NewClientWithBaseURL(config.TunnelAPIURL, config.BootstrapBackoffRetries, log.Logger())
+	if err != nil {
+		return nil, fmt.Errorf("configure tunnel bootstrap: %w", err)
+	}
 
 	edgeAddrHandler := NewIPAddrFallback(config.MaxEdgeAddrRetries)
 	edgeBindAddr := config.EdgeBindAddr
@@ -101,6 +133,7 @@ func NewSupervisor(config *TunnelConfig, orchestrator *orchestration.Orchestrato
 		orchestrator:            orchestrator,
 		edgeIPs:                 edgeIPs,
 		edgeTunnelServer:        &edgeTunnelServer,
+		bootstrapClient:         bootstrapClient,
 		tunnelErrors:            make(chan tunnelError),
 		tunnelsConnecting:       map[int]chan struct{}{},
 		tunnelsProtocolFallback: map[int]*protocolFallback{},
@@ -109,10 +142,26 @@ func NewSupervisor(config *TunnelConfig, orchestrator *orchestration.Orchestrato
 	}, nil
 }
 
+// Run loads edge trust and manages tunnel connections until shutdown.
 func (s *Supervisor) Run(
 	ctx context.Context,
 	connectedSignal *signal.Signal,
 ) error {
+	return s.run(ctx, connectedSignal, nil)
+}
+
+func (s *Supervisor) run(ctx context.Context, connectedSignal *signal.Signal, startPrechecks StartPrechecksFunc) error {
+	result, err := s.bootstrapAtStartup(ctx)
+	if err != nil {
+		if errors.Is(err, errEarlyShutdown) {
+			return nil
+		}
+		return err
+	}
+	if result != nil && startPrechecks != nil {
+		startPrechecks(*result)
+	}
+
 	if s.config.ICMPRouterServer != nil {
 		go func() {
 			if err := s.config.ICMPRouterServer.Serve(ctx); err != nil && ctx.Err() == nil {
@@ -127,8 +176,30 @@ func (s *Supervisor) Run(
 	return s.runWithRegionChanges(ctx, connectedSignal)
 }
 
+// bootstrapAtStartup loads edge trust and both SNIs before any edge connection.
+func (s *Supervisor) bootstrapAtStartup(ctx context.Context) (*StartupBootstrapResult, error) {
+	if !s.config.ShouldBootstrap() {
+		return nil, nil
+	}
+	if !s.config.EdgeCAOverride {
+		if err := s.loadEdgeRootCAs(ctx); err != nil {
+			return nil, err
+		}
+	}
+	// The Worker is authoritative for both SNIs, so wait for a valid response.
+	metadata, err := s.refreshBootstrap(ctx, connection.ProtocolList...)
+	if err != nil {
+		return nil, fmt.Errorf("fetch startup bootstrap metadata: %w", err)
+	}
+	return &StartupBootstrapResult{
+		ProbeServerName: metadata.SNI[bootstrap.ProbeSNIKey],
+		EdgeTLSConfigs:  maps.Clone(s.config.EdgeTLSConfigs),
+	}, nil
+}
+
 // runWithRegionChanges runs the tunnel connections until shutdown. On an account
-// region change, it waits for all connections to stop before reconnecting.
+// region change, it waits for all connections to stop and refreshes bootstrap
+// metadata before reconnecting.
 func (s *Supervisor) runWithRegionChanges(ctx context.Context, connectedSignal *signal.Signal) error {
 	var nextRegionChange time.Time
 	for {
@@ -151,15 +222,117 @@ func (s *Supervisor) runWithRegionChanges(ctx context.Context, connectedSignal *
 		nextRegionChange = time.Now().Add(tunnelRetryDuration)
 		s.log.Logger().Info().Msg("Account region changed; restarting tunnel connections")
 
+		// Region-change refresh only applies to QUIC. Preserve the HTTP/2
+		// SNI from startup until the full refresh is implemented (TUN-11529).
+		if _, err := s.refreshBootstrap(ctx, regionalizedProtocols...); err != nil {
+			if errors.Is(err, errEarlyShutdown) || ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+
 		// runConnections has drained the old group, so no connection goroutine
 		// can still use this map or notify the previous group's signal.
 		s.tunnelsConnecting = make(map[int]chan struct{})
 		s.nextConnectedSignal = nil
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-s.gracefulShutdownC:
+			return nil
+		default:
+		}
+		regionChangeRestarts.Inc()
+	}
+}
+
+// refreshBootstrap replaces TLS configs before the first connection group or
+// after the previous group has drained. Reconnects reuse those configs.
+func (s *Supervisor) refreshBootstrap(ctx context.Context, protocols ...connection.Protocol) (*bootstrap.Response, error) {
+	ctx, cancel := s.bootstrapContext(ctx)
+	defer cancel()
+
+	result, err := s.bootstrapClient.FetchMetadata(ctx, s.config.NamedTunnel.Credentials, s.config.ClientConfig, protocols...)
+	if ctx.Err() != nil {
+		return nil, errEarlyShutdown
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, protocol := range protocols {
+		config, ok := s.config.EdgeTLSConfigs[protocol]
+		serverName := result.SNI[protocol.String()]
+		if !ok || serverName == "" {
+			continue
+		}
+
+		clone := config.Clone()
+		clone.ServerName = serverName
+		s.config.EdgeTLSConfigs[protocol] = clone
+	}
+	return result, nil
+}
+
+// loadEdgeRootCAs runs once before the HA group starts. The bundle is shared
+// across accounts in the realm, so region-change SNI refreshes retain it.
+func (s *Supervisor) loadEdgeRootCAs(ctx context.Context) error {
+	config := s.config
+
+	ctx, cancel := s.bootstrapContext(ctx)
+	defer cancel()
+	certs, err := s.bootstrapClient.FetchRootCAs(ctx)
+	if ctx.Err() != nil {
+		return errEarlyShutdown
+	}
+	if err != nil {
+		return err
+	}
+
+	configs := make(map[connection.Protocol]*tls.Config, len(config.EdgeTLSConfigs))
+	for protocol, base := range config.EdgeTLSConfigs {
+		roots := base.RootCAs
+		if roots == nil {
+			roots, err = x509.SystemCertPool()
+			if err != nil {
+				return fmt.Errorf("load system roots for %s: %w", protocol, err)
+			}
+		} else {
+			roots = roots.Clone()
+		}
+		for _, cert := range certs {
+			roots.AddCert(cert)
+		}
+		// A base config can be shared across protocols. Replace its pool on a copy.
+		cloned := base.Clone()
+		cloned.RootCAs = roots
+		configs[protocol] = cloned
+	}
+	config.EdgeTLSConfigs = configs
+	return nil
+}
+
+// bootstrapContext cancels bootstrap requests on graceful shutdown as well as
+// when the caller's context ends.
+func (s *Supervisor) bootstrapContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		select {
+		case <-s.gracefulShutdownC:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() {
+		cancel()
+		<-done
 	}
 }
 
 // runConnections owns one HA connection group. Every exit cancels and drains
-// that group before the supervisor can start another.
+// that group before the supervisor can refresh configuration or start another.
 func (s *Supervisor) runConnections(ctx context.Context, connectedSignal *signal.Signal) error {
 	ctx, cancel := context.WithCancel(ctx)
 	tunnelsActive := 0
@@ -195,27 +368,42 @@ func (s *Supervisor) runConnections(ctx context.Context, connectedSignal *signal
 		// (note that this may also be caused by context cancellation)
 		case tunnelError := <-s.tunnelErrors:
 			tunnelsActive--
-			if !shuttingDown && errors.Is(tunnelError.err, connection.ErrRegionChanged) {
+			action := classifyTunnelServeError(tunnelError.err)
+			if !shuttingDown && action == restartGroup {
 				// The deferred cleanup drains the entire group. The outer loop
 				// handles the restart instead of retrying this connection alone.
 				return connection.ErrRegionChanged
 			}
 			s.log.ConnAwareLogger().Err(tunnelError.err).Int(connection.LogFieldConnIndex, tunnelError.index).Msg("Connection terminated")
-			if tunnelError.err != nil && !shuttingDown {
-				// Make sure we don't continue if there is no more fallback allowed
-				if _, retry := s.tunnelsProtocolFallback[tunnelError.index].GetMaxBackoffDuration(ctx); !retry {
-					continue
-				}
-				tunnelsWaiting = append(tunnelsWaiting, tunnelError.index)
-				s.waitForNextTunnel(tunnelError.index)
 
-				if backoffTimer == nil {
-					backoffTimer = backoff.BackoffTimer()
+			// A clean exit or shutdown never retries this slot; the group ends
+			// only once no other connection is still live.
+			if shuttingDown || tunnelError.err == nil {
+				if tunnelsActive == 0 {
+					s.log.ConnAwareLogger().Msg("no more connections active and exiting")
+					return nil
 				}
-			} else if tunnelsActive == 0 {
-				s.log.ConnAwareLogger().Msg("no more connections active and exiting")
-				// All connected tunnels exited gracefully, no more work to do
-				return nil
+				continue
+			}
+
+			if action == stopConnection {
+				s.waitForNextTunnel(tunnelError.index)
+				if tunnelsActive == 0 && len(tunnelsWaiting) == 0 {
+					return tunnelError.err
+				}
+				continue
+			}
+
+			// restartGroup was handled above, so isRetryable only admits
+			// retryable exits that still have backoff budget left.
+			if !action.isRetryable(ctx, s.tunnelsProtocolFallback[tunnelError.index]) {
+				continue
+			}
+			tunnelsWaiting = append(tunnelsWaiting, tunnelError.index)
+			s.waitForNextTunnel(tunnelError.index)
+
+			if backoffTimer == nil {
+				backoffTimer = backoff.BackoffTimer()
 			}
 		// Backoff was set and its timer expired
 		case <-backoffTimer:
@@ -312,74 +500,11 @@ func (s *Supervisor) startFirstTunnel(
 	// If the first tunnel disconnects, keep restarting it.
 	for {
 		err = s.edgeTunnelServer.Serve(ctx, firstConnIndex, s.tunnelsProtocolFallback[firstConnIndex], connectedSignal)
-		if ctx.Err() != nil {
-			return
-		}
-		if err == nil {
-			return
-		}
-		if errors.Is(err, connection.ErrRegionChanged) {
-			// Restarting only the first connection would leave the rest of the
-			// HA group using the old region. Let the supervisor restart them all.
-			return
-		}
-		// Make sure we don't continue if there is no more fallback allowed
-		if _, retry := s.tunnelsProtocolFallback[firstConnIndex].GetMaxBackoffDuration(ctx); !retry {
-			return
-		}
-		// Try again for Unauthorized errors because we hope them to be
-		// transient due to edge propagation lag on new Tunnels.
-		if strings.Contains(err.Error(), "Unauthorized") {
-			continue
-		}
-		if registrationErr, ok := errors.AsType[connection.ServerRegisterTunnelError](err); ok {
-			if registrationErr.Permanent {
-				return
-			}
-			continue
-		}
-		if _, ok := errors.AsType[edgediscovery.ErrNoAddressesLeft](err); ok {
-			// If your provided addresses are not available, we will keep trying regardless.
-			if !isStaticEdge {
-				return
-			}
-			continue
-		}
-		if !isRetryableStartupError(err) {
-			// Non-retryable errors should bail startup
+		action := classifyTunnelServeError(err)
+		if !action.isRetryable(ctx, s.tunnelsProtocolFallback[firstConnIndex]) || !action.isStartupRetryable(err, isStaticEdge) {
 			return
 		}
 	}
-}
-
-// isRetryableStartupError reports whether the first tunnel connection should keep
-// retrying for the given error. Wrapped connection errors are classified by their inner type.
-func isRetryableStartupError(err error) bool {
-	if errors.Is(err, connection.ErrDuplicateConnection) {
-		return true
-	}
-	if _, ok := errors.AsType[*quic.IdleTimeoutError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[*quic.ApplicationError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[edgediscovery.DialError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[*connection.EdgeQuicDialError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[*connection.ControlStreamError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[*connection.StreamListenerError](err); ok {
-		return true
-	}
-	if _, ok := errors.AsType[*connection.DatagramManagerError](err); ok {
-		return true
-	}
-	return false
 }
 
 // startTunnel starts a new tunnel connection. The resulting error will be sent on
